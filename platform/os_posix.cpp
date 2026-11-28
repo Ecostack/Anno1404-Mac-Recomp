@@ -26,6 +26,7 @@
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <CommonCrypto/CommonDigest.h>
 #endif
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
@@ -36,6 +37,47 @@ struct OsThread {
 };
 
 extern "C" {
+
+int os_random_bytes(void *out, size_t size) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0)
+        return -1;
+    auto *bytes = static_cast<unsigned char *>(out);
+    size_t done = 0;
+    while (done < size) {
+        ssize_t count = read(fd, bytes + done, size - done);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            close(fd);
+            return -1;
+        }
+        done += static_cast<size_t>(count);
+    }
+    close(fd);
+    return 0;
+}
+
+size_t os_digest(uint32_t algorithm, const void *data, size_t size, uint8_t *out) {
+#ifdef __APPLE__
+    if (size > UINT32_MAX)
+        return 0;
+    switch (algorithm) {
+    case 0x8003:
+        return CC_MD5(data, (CC_LONG)size, out) ? 16 : 0;
+    case 0x8004:
+        return CC_SHA1(data, (CC_LONG)size, out) ? 20 : 0;
+    case 0x800c:
+        return CC_SHA256(data, (CC_LONG)size, out) ? 32 : 0;
+    }
+#else
+    (void)algorithm;
+    (void)data;
+    (void)size;
+    (void)out;
+#endif
+    return 0;
+}
 
 OsThread *os_thread_create(void *(*fn)(void *), void *arg, size_t stack_bytes) {
     OsThread *t = (OsThread *)calloc(1, sizeof *t);
@@ -71,6 +113,18 @@ void os_thread_exit(void) {
 }
 OsThreadId os_thread_self(void) {
     return (OsThreadId)(uintptr_t)pthread_self();
+}
+// On arm64 Darwin, the thread's TSD base in TPIDRRO_EL0: one register read
+// where pthread_self is a call through a stub. Older systems keep the CPU
+// number in its low three bits.
+uintptr_t os_thread_word(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    uintptr_t v;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(v));
+    return v & ~(uintptr_t)7;
+#else
+    return (uintptr_t)pthread_self();
+#endif
 }
 OsThreadId os_thread_id_of(const OsThread *t) {
     return (OsThreadId)(uintptr_t)t->handle;
@@ -183,6 +237,23 @@ const char *os_temp_dir(void) {
     while (n > 1 && buf[n - 1] == '/')
         buf[--n] = 0;
     return buf;
+}
+
+const char *os_font_dir(int index) {
+    static const char *const dirs[] = {
+#if defined(__APPLE__)
+        "/System/Library/Fonts/Supplemental",
+        "/Library/Fonts",
+        "/System/Library/Fonts",
+#elif defined(__ANDROID__)
+        "/system/fonts",
+#else
+        "/usr/share/fonts/truetype/msttcorefonts",
+        "/usr/share/fonts/TTF",
+        "/usr/share/fonts/truetype",
+#endif
+    };
+    return index >= 0 && size_t(index) < sizeof dirs / sizeof dirs[0] ? dirs[index] : nullptr;
 }
 
 const char *os_null_device(void) {

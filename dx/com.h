@@ -152,6 +152,9 @@ enum ComIface : uint16_t {
     IF_D3DSURFACE8,
     IF_D3DVERTEXBUFFER8,
     IF_D3DINDEXBUFFER8,
+    IF_D3DXBUFFER,
+    IF_D3DXFONT,
+    IF_D3DXEFFECTCOMPILER,
     IF_COUNT
 };
 
@@ -209,16 +212,19 @@ enum ComKind : uint16_t {
     K_MF_CLOCK,
     K_MF_VIDEO_DISPLAY, // IMFVideoDisplayControl on the session's renderer
     K_MF_AUDIO_VOLUME,
-    K_D3D9,           // the IDirect3D9 factory object
-    K_D3D9DEVICE,     // one device created from it
-    K_D3DXEFFECTPOOL, // the D3DX effect pool a game shares between effects
-    K_D3DXEFFECT,     // one effect loaded from the executable's resources
-    K_D3D9TEXTURE,    // a 2D or cube texture and its levels
-    K_D3D9SURFACE,    // one surface: a texture level, a back buffer, a depth buffer
-    K_D3D9VB,         // a vertex buffer
-    K_D3D9IB,         // an index buffer
-    K_D3D9DECL,       // a vertex declaration
-    K_D3D9QUERY,      // an occlusion or event query
+    K_D3D9,               // the IDirect3D9 factory object
+    K_D3D9DEVICE,         // one device created from it
+    K_D3DXEFFECTPOOL,     // the D3DX effect pool a game shares between effects
+    K_D3DXEFFECT,         // one effect loaded from the executable's resources
+    K_D3D9TEXTURE,        // a 2D or cube texture and its levels
+    K_D3D9SURFACE,        // one surface: a texture level, a back buffer, a depth buffer
+    K_D3D9VB,             // a vertex buffer
+    K_D3D9IB,             // an index buffer
+    K_D3D9DECL,           // a vertex declaration
+    K_D3D9QUERY,          // an occlusion or event query
+    K_D3DXBUFFER,         // guest-owned D3DX bytecode, image or diagnostic buffer
+    K_D3DXFONT,           // font description, GDI face/DC and retained D3D9 device
+    K_D3DXEFFECTCOMPILER, // parsed effect plus owned native compiler output
 };
 
 // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and
@@ -287,6 +293,10 @@ struct ComObj {
     uint32_t ckey_dst_lo = 0, ckey_dst_hi = 0;
     bool has_ckey_src = false, has_ckey_dst = false;
     int32_t lock_count = 0;
+    // A vertex or index buffer: the bytes the open Locks cover, and how often
+    // it has been locked. From its second Lock on its guest copy stays, so a
+    // buffer refilled every frame is not copied whole in and out each time.
+    uint32_t lock_lo = 0, lock_hi = 0, lock_uses = 0;
     // Once handed a writable Lock pointer, the guest may keep using it forever.
     bool retained_pointer = false;
     bool is_primary = false;
@@ -348,9 +358,11 @@ struct ComObj {
 
     // --- K_DINPUT / K_DIDEVICE
     uint32_t di_version = 0;
-    bool di_wide = false;  // created through DirectInputCreateW: DIDEVICEINSTANCEW layouts
-    uint32_t dev_type = 0; // DIDEVTYPE_MOUSE / _KEYBOARD / _JOYSTICK
-    uint32_t samples = 0;  // Direct3D 9 surfaces and devices: multisample count, 0 for none
+    bool di_wide = false;       // created through DirectInputCreateW: DIDEVICEINSTANCEW layouts
+    uint32_t dev_type = 0;      // DIDEVTYPE_MOUSE / _KEYBOARD / _JOYSTICK
+    uint32_t samples = 0;       // Direct3D 9 surfaces and devices: multisample count, 0 for none
+    uint32_t sync_interval = 0; // Direct3D 9 devices: refreshes per Present, 0 for immediate
+    void *gpu_mirror = nullptr; // Direct3D 9 resources: their GpuMirror, once there is one
     bool acquired = false;
     uint32_t di_coop = 0;
     uint32_t data_format_size = 0;
@@ -409,6 +421,8 @@ void com_reset();
 
 ComObj *com_new(ComKind kind);
 ComObj *com_get(uint32_t id);
+// Runs before com_new grows the object table, for a thread reading it.
+extern void (*g_com_new_hook)();
 // The object a guest interface pointer refers to, or null when `addr` is not
 // one of ours. `want` may be IF_NONE to accept any interface.
 ComObj *com_this(uint32_t addr, ComIface want = IF_NONE);

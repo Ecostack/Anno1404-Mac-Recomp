@@ -14,8 +14,9 @@
 
 uint8_t *g_mem;
 const int recomp_resumable_stacks = 0;
+uint32_t recomp_call_return_cache[1u << RECOMP_CALL_RETURN_CACHE_BITS];
 /* No watchpoint is armed and no DirectDraw lock is open here: both stay
- * empty, and a store costs the runtime's two compares. */
+ * empty, and g_store_hooks stays zero. */
 uint32_t g_watch_base, g_watch_len;
 void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value) {
     (void)addr;
@@ -23,7 +24,13 @@ void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value) {
     (void)value;
 }
 RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
-uint32_t g_dirty_count;
+uint32_t g_dirty_count, g_store_hooks, g_guest_lock;
+/* The store hooks' out-of-line half; g_store_hooks stays zero, so it only
+ * runs if a case arms it. */
+void recomp_store_hooks_slow(uint32_t a, uint32_t n, uint64_t v) {
+    if (g_watch_len != 0 && a < g_watch_base + g_watch_len && g_watch_base < a + n)
+        recomp_watch_hit(a, n, v);
+}
 
 static uint32_t last_shim, last_unknown, last_div_error;
 static unsigned harness_checks_run;
@@ -59,6 +66,14 @@ int recomp_module_call(X86 *c, uint32_t target) {
     (void)c;
     (void)target;
     return 0;
+}
+/* recomp_return past its inline cache hit, as runtime/cpu.cpp has it for an
+ * image with no shims or modules. */
+void recomp_return_slow(X86 *c) {
+    if (recomp_is_any_call_return(c->eip))
+        return;
+    if (recomp_index_of(c->eip) >= 0)
+        recomp_call(c, c->eip);
 }
 /* Instruction fixtures have no runtime guest_call callback checkpoints. */
 void recomp_callback_return(X86 *c) {

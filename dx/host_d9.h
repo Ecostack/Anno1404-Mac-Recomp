@@ -60,6 +60,9 @@ typedef struct HostD9Target {
 typedef struct HostD9Stream {
     uint32_t buffer; // buffer id, or 0 for the draw's inline vertices
     uint32_t offset, stride;
+    // Hardware instancing (SetStreamSourceFreq): 0 steps per vertex; n > 0
+    // steps one element per n instances.
+    uint32_t instance_rate;
 } HostD9Stream;
 
 typedef struct HostD9Draw {
@@ -82,6 +85,7 @@ typedef struct HostD9Draw {
     uint32_t decl_size;
     uint32_t decl_id; // stable key for `decl`
     HostD9Stream stream[8];
+    uint32_t instance_count; // 0 or 1: one instance
     const uint8_t *inline_vertices;
     uint32_t inline_bytes;
 
@@ -95,8 +99,9 @@ typedef struct HostD9Draw {
     uint32_t start; // first vertex, or first index when indexed
     int32_t base_vertex;
 
-    uint32_t sampler_texture[16];    // texture ids; 0: none
-    const uint32_t *sampler_state;   // 16 x 14, indexed [stage * 14 + D3DSAMPLERSTATETYPE]
+    // 0-15 pixel samplers, 16-19 the vertex shader's samplers 0-3.
+    uint32_t sampler_texture[20];    // texture ids; 0: none
+    const uint32_t *sampler_state;   // 20 x 14, indexed [stage * 14 + D3DSAMPLERSTATETYPE]
     const uint32_t *render_state;    // 256, D3DRENDERSTATETYPE
     const uint8_t *render_state_set; // 256 flags: the game set it
     uint32_t projected_mask;         // stages with D3DTTFF_PROJECTED

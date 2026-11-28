@@ -9,6 +9,10 @@
 /.omx/
 /.claude/
 /.codex/
+/games/*/original
+/games/*/analysis/
+/games/*/build/
+/games/*/logs/
 CMakeUserPresets.json
 __pycache__/
 *.pyc

@@ -1,8 +1,8 @@
 # The guest runtime. Object libraries, so every source is linked into every
 # consumer exactly as the shell scripts linked every object.
 set(POP_RUNTIME_SOURCES
-  memory.cpp loader.cpp imports.cpp cpu.cpp thunks.cpp seh.cpp profile.cpp kernel32.cpp kernel32_wide.cpp
-  resources.cpp oleaut32.cpp mods_seam.cpp user32.cpp user32_wide.cpp user32_vcl.cpp user32_static.cpp
+  memory.cpp loader.cpp imports.cpp cpu.cpp thunks.cpp seh.cpp profile.cpp kernel32.cpp kernel32_wide.cpp imagehlp.cpp crypto.cpp
+  resources.cpp oleaut32.cpp mods_seam.cpp user32.cpp user32_rects.cpp user32_wide.cpp user32_vcl.cpp user32_static.cpp
   misc.cpp misc_dlls.cpp comctl32.cpp gdi32.cpp gdi32_draw.cpp gdi32_text.cpp gdi32_truetype.cpp msimg32.cpp
   media_foundation.cpp layout.cpp interp.cpp discovery.cpp)
 
@@ -27,6 +27,7 @@ target_include_directories(recomp_runtime PUBLIC ${POP_ROOT} ${CMAKE_CURRENT_SOU
 target_link_libraries(recomp_runtime PUBLIC recomp_platform)
 target_compile_options(recomp_runtime PRIVATE ${POP_WARN_HOST})
 pop_optimize(recomp_runtime 2)
+pop_pgo(recomp_runtime)
 
 # POPM_TESTING compiles the test-only entry points (loader reset, owner
 # counter seam, scheduler latch reset). None exists in a real build.
@@ -75,8 +76,19 @@ target_compile_options(runtime_tests PRIVATE ${POP_WARN_HOST})
 pop_optimize(runtime_tests 1)
 pop_test_binary(runtime_tests)
 add_test(NAME runtime_tests COMMAND runtime_tests WORKING_DIRECTORY ${POP_ROOT})
+add_test(NAME runtime_allocator_tests COMMAND runtime_tests --allocator-only WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(runtime_allocator_tests PROPERTIES LABELS nogame TIMEOUT 30)
 add_test(NAME runtime_pulse_tests COMMAND runtime_tests --pulse-only WORKING_DIRECTORY ${POP_ROOT})
 set_tests_properties(runtime_pulse_tests PROPERTIES LABELS nogame TIMEOUT 30)
+add_test(NAME runtime_critical_section_tests COMMAND runtime_tests --critical-sections-only
+         WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(runtime_critical_section_tests PROPERTIES LABELS nogame TIMEOUT 30)
+add_test(NAME runtime_image_mapping_tests COMMAND runtime_tests --image-mapping-only
+         WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(runtime_image_mapping_tests PROPERTIES LABELS nogame TIMEOUT 30)
+add_test(NAME runtime_startup_probe_tests COMMAND runtime_tests --startup-probes-only
+         WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(runtime_startup_probe_tests PROPERTIES LABELS nogame TIMEOUT 30)
 # TIMEOUT for the reason interp_tests has one: this suite also runs guest
 # code through the interpreter. It takes two seconds when that returns.
 set_tests_properties(runtime_tests PROPERTIES LABELS game TIMEOUT 600

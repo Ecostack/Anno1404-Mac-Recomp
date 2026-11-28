@@ -117,6 +117,8 @@ struct Service : std::enable_shared_from_this<Service> {
     double last_link_tick = -1, window_started = -1;
     unsigned faults = 0, logged_faults = 0;
     double frame_period = 1.0 / 60, fake_now = 0;
+    double guest_period = 0;   // the refresh period guest_slot counts in
+    double guest_slot = -1e18; // the refresh the guest's last vsynced present went to
     double last_repeat_ts = -1;
     void fault(unsigned bit, const char *reason) { // mutex held
         if (logged_faults & bit)
@@ -376,17 +378,37 @@ struct Service : std::enable_shared_from_this<Service> {
         if (offscreen || !success || stop) {
             f->shown = true;
             f->presented_ts = ts;
-        } else
+        } else if (f->not_presented)
+            retire_unpresented(f);
+        else
             completion_fallback(f, ts);
         sweep();
         completed.notify_all();
         wake.notify_one();
     }
+    // A drawable the display never showed is finished all the same: count it
+    // as the command-completion fallback does, without its wait. Holding it
+    // for the grace held its flight slot, and with three slots and a 42 ms
+    // grace at 120 Hz that capped what reached the screen near 70 FPS.
+    void retire_unpresented(const std::shared_ptr<Frame> &f) { // mutex held
+        if (f->released || f->dropped || f->shown || !f->gpu)
+            return;
+        f->shown = true;
+        f->completion_fallback = true;
+        f->presented_ts = f->gpu_ts;
+        trace_ack(*f, "unpresented", f->gpu_ts);
+        sweep();
+    }
     void ack_presented(const std::shared_ptr<Frame> &f, double ts) {
         std::lock_guard lock(mutex);
         trace_ack(*f, "presented", ts);
-        if (!(ts > 0) && !fake)
-            return; // zero presentedTime is not presentation
+        if (!(ts > 0) && !fake) {
+            // zero presentedTime is not presentation
+            f->not_presented = true;
+            retire_unpresented(f);
+            wake.notify_one();
+            return;
+        }
         if (f->released || f->dropped || f->shown)
             return;
         f->shown = true;
@@ -426,14 +448,8 @@ struct Service : std::enable_shared_from_this<Service> {
             // frames on timeout without slowing the pipeline to one flight.
             device->present(cb, chain, drawable, duration_pacing ? period : 0.0,
                             [weak, f](double ts) {
-                                if (auto service = weak.lock()) {
-                                    if (ts > 0)
-                                        service->ack_presented(f, ts);
-                                    else {
-                                        std::lock_guard lock(service->mutex);
-                                        service->trace_ack(*f, "presented", ts);
-                                    }
-                                }
+                                if (auto service = weak.lock())
+                                    service->ack_presented(f, ts);
                             });
         }
         device->commit(cb);
@@ -1880,6 +1896,44 @@ extern "C" double host_present_refresh_delay(int intervals) {
     }
     const double next = (std::floor(now / period) + intervals) * period;
     return next > now ? next - now : 0.0;
+}
+
+// Adaptive vsync for a renderer that asks for a sync interval: how long to
+// wait before presenting so that no two frames land in one refresh. The pacer
+// takes the newest frame at each refresh, so a second present in the same one
+// replaced the first: a menu rendered at 170 fps on a 120 Hz display advanced
+// one frame, then two, and its panning background shook. A present that would
+// share a refresh waits a quarter period into the next, clear of wake-up
+// jitter either side of the tick; a late one goes at once, as triple buffering
+// shows it, instead of waiting a whole refresh more. Zero on a headless
+// presenter.
+//
+// A slot is the clock divided by the period, so it means nothing under another
+// period. A window moved from a 120 Hz display to a 60 Hz one would otherwise
+// wait until twice the machine's uptime.
+double host_present_vsync_delay_at(double now, double period, int intervals, double *guest_slot,
+                                   double *guest_period) {
+    const double slot = std::floor(now / period);
+    if (period != *guest_period) {
+        *guest_period = period;
+        *guest_slot = slot;
+    }
+    if (slot >= *guest_slot + intervals) {
+        *guest_slot = slot;
+        return 0.0;
+    }
+    *guest_slot += intervals;
+    const double at = (*guest_slot + 0.25) * period;
+    return at > now ? at - now : 0.0;
+}
+extern "C" double host_present_vsync_delay(int intervals) {
+    auto s = active.load();
+    if (!s || s->fake || !s->device || intervals <= 0)
+        return 0.0;
+    std::lock_guard lock(s->mutex);
+    const double period = s->frame_period > 0 ? s->frame_period : 1.0 / 60;
+    return host_present_vsync_delay_at(s->device->now_seconds(), period, intervals, &s->guest_slot,
+                                       &s->guest_period);
 }
 
 extern "C" void host_present_seal_window() {

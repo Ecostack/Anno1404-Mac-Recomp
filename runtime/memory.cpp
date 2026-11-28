@@ -9,6 +9,7 @@
 #include <execinfo.h>
 #endif
 #include <algorithm>
+#include <vector>
 #include <map>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +32,8 @@ uint32_t g_watch_base = 0;
 uint32_t g_watch_len = 0;
 RecompDirty g_dirty[RECOMP_DIRTY_SLOTS];
 uint32_t g_dirty_count = 0;
+uint32_t g_store_hooks = 0;
+uint32_t g_guest_lock = 0;
 
 namespace {
 struct WatchArm {
@@ -53,6 +56,7 @@ struct WatchArm {
             len = GUEST_SIZE - base;
         g_watch_base = (uint32_t)base;
         g_watch_len = (uint32_t)len;
+        recomp_store_hooks_refresh();
     }
 };
 WatchArm g_watch_arm;
@@ -101,6 +105,13 @@ extern "C" void recomp_frame_changed(X86 *c, uint32_t target, uint32_t before, u
              before, c ? c->eip : 0u);
 }
 
+extern "C" void recomp_store_hooks_slow(uint32_t a, uint32_t n, uint64_t v) {
+    if (g_watch_len != 0 && a < g_watch_base + g_watch_len && g_watch_base < a + n)
+        recomp_watch_hit(a, n, v);
+    if (g_dirty_count != 0)
+        recomp_dirty(a, n);
+}
+
 extern "C" void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value) {
     // Report every write, not just the first: what matters is which of them
     // was the last one before the damage was read back, and a legitimate
@@ -114,13 +125,11 @@ extern "C" void recomp_watch_hit(uint32_t addr, uint32_t n, uint64_t value) {
 // Logging helpers (declared in guest.h; kept here so every translation unit in
 // the runtime gets them without a separate object file).
 // ---------------------------------------------------------------------------
-int log_level() {
-    static int lvl = -1;
-    if (lvl < 0) {
-        const char *e = recomp_env("LOG");
-        lvl = e ? atoi(e) : 1;
-    }
-    return lvl;
+int g_log_level = -1;
+int log_level_slow() {
+    const char *e = recomp_env("LOG");
+    g_log_level = e ? atoi(e) : 1;
+    return g_log_level;
 }
 
 void log_msg(int level, const char *fmt, ...) {
@@ -299,31 +308,49 @@ struct Blk {
 // first fit walks free blocks instead of the whole heap.
 std::map<uint32_t, Blk> *g_blocks = nullptr;
 std::set<uint32_t> *g_free = nullptr;
+// Size groups skip undersized holes without changing address-first fit.
+std::map<uint32_t, std::set<uint32_t>> *g_free_sizes = nullptr;
+bool g_top_down = false;
 uint64_t g_total_allocs = 0, g_total_frees = 0;
+std::vector<HeapRegion> g_regions;
 
 inline uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
-// Largest request the arena could ever satisfy. Anything at or above this
-// would overflow the rounding in align_up (0xffffffff rounds to 0), so it is
-// rejected before any arithmetic on it.
-const uint32_t HEAP_ARENA_BYTES = HEAP_LIMIT - HEAP_BASE;
+// Largest request the arena could ever satisfy: the biggest region. Anything
+// above it would overflow the rounding in align_up (0xffffffff rounds to 0),
+// so it is rejected before any arithmetic on it.
+uint32_t g_arena_bytes = HEAP_LIMIT - HEAP_BASE;
 inline bool size_is_sane(uint32_t size) {
-    return size <= HEAP_ARENA_BYTES;
+    return size <= g_arena_bytes;
 }
 
-// Records a block, keeping the free index in step.
+void remove_free(uint32_t addr, uint32_t size) {
+    if (!g_free->erase(addr))
+        return;
+    auto bucket = g_free_sizes->find(size);
+    if (bucket != g_free_sizes->end()) {
+        bucket->second.erase(addr);
+        if (bucket->second.empty())
+            g_free_sizes->erase(bucket);
+    }
+}
+
+// Records a block, keeping both free indexes in step.
 void put_block(uint32_t addr, uint32_t size, uint32_t req, bool used) {
+    auto old = g_blocks->find(addr);
+    if (old != g_blocks->end())
+        remove_free(addr, old->second.size);
     (*g_blocks)[addr] = Blk{size, req, used};
-    if (used)
-        g_free->erase(addr);
-    else
+    if (!used) {
         g_free->insert(addr);
+        (*g_free_sizes)[size].insert(addr);
+    }
 }
 
 void drop_block(std::map<uint32_t, Blk>::iterator it) {
-    g_free->erase(it->first);
+    remove_free(it->first, it->second.size);
     g_blocks->erase(it);
 }
 
@@ -332,9 +359,14 @@ void heap_reset() {
         g_blocks = new std::map<uint32_t, Blk>();
     if (!g_free)
         g_free = new std::set<uint32_t>();
+    if (!g_free_sizes)
+        g_free_sizes = new std::map<uint32_t, std::set<uint32_t>>();
     g_blocks->clear();
     g_free->clear();
+    g_free_sizes->clear();
     put_block(HEAP_BASE, HEAP_LIMIT - HEAP_BASE, 0, false);
+    g_regions.assign(1, HeapRegion{HEAP_BASE, HEAP_LIMIT});
+    g_arena_bytes = HEAP_LIMIT - HEAP_BASE;
     g_total_allocs = g_total_frees = 0;
 }
 
@@ -353,6 +385,7 @@ void mem_init() {
     }
     g_mem = (uint8_t *)p;
     heap_reset();
+    heap_set_top_down(recomp_env("HEAP_TOP_DOWN") != nullptr);
 }
 
 void mem_shutdown() {
@@ -369,14 +402,33 @@ void mem_shutdown() {
         delete g_free;
         g_free = nullptr;
     }
+    delete g_free_sizes;
+    g_free_sizes = nullptr;
+}
+
+bool heap_add_region(uint32_t base, uint32_t end) {
+    if (!g_blocks || end <= base || (base & 15) || (end & 15) || end > GUEST_SIZE)
+        return false;
+    for (const HeapRegion &r : g_regions)
+        if (base <= r.end && r.base <= end) // overlapping or touching
+            return false;
+    put_block(base, end - base, 0, false);
+    g_regions.push_back(HeapRegion{base, end});
+    std::sort(g_regions.begin(), g_regions.end(),
+              [](const HeapRegion &a, const HeapRegion &b) { return a.base < b.base; });
+    g_arena_bytes = std::max(g_arena_bytes, end - base);
+    return true;
+}
+
+std::vector<HeapRegion> heap_regions() {
+    return g_regions;
 }
 
 uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
     if (!g_blocks)
         return 0;
     if (!size_is_sane(size)) {
-        LOGW("heap_alloc: refusing a %u byte request, the arena is %u bytes", size,
-             HEAP_ARENA_BYTES);
+        LOGW("heap_alloc: refusing a %u byte request, the arena is %u bytes", size, g_arena_bytes);
         // Oversized requests often originate in a corrupted guest length.
         // Use this thread's register file, including worker-thread callers.
         if (const X86 *c = guest_current_context()) {
@@ -406,17 +458,40 @@ uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
         align = 16;
     uint32_t need = align_up(size ? size : 1, 16);
 
-    for (uint32_t start : *g_free) {
-        auto it = g_blocks->find(start);
-        if (it == g_blocks->end() || it->second.used)
-            continue; // index out of step
-        uint32_t len = it->second.size;
-        uint32_t user = align_up(start, align);
-        if (user < start)
-            continue; // overflow
+    uint32_t first = 0;
+    // Top-down takes the highest block that fits and cuts from its top, so a
+    // game meets high addresses at once rather than when the heap fills.
+    uint32_t top_user = 0;
+    if (g_top_down) {
+        uint32_t top_block = 0, top_len = 0;
+        for (auto bucket = g_free_sizes->lower_bound(need); bucket != g_free_sizes->end(); ++bucket)
+            if (*bucket->second.rbegin() > top_block && bucket->first >= need + align) {
+                top_block = *bucket->second.rbegin();
+                top_len = bucket->first;
+            }
+        if (top_block)
+            top_user = (top_block + top_len - need) & ~(align - 1);
+        if (top_user)
+            first = top_block;
+    }
+    for (auto bucket = g_free_sizes->lower_bound(need); !top_user && bucket != g_free_sizes->end();
+         ++bucket) {
+        const uint32_t len = bucket->first;
+        for (uint32_t start : bucket->second) {
+            if (first && start >= first)
+                break;
+            uint32_t user = align_up(start, align);
+            if (user >= start && user - start <= len && need <= len - (user - start)) {
+                first = start;
+                break;
+            }
+        }
+    }
+    if (first) {
+        auto it = g_blocks->find(first);
+        uint32_t start = first, len = it->second.size;
+        uint32_t user = top_user ? top_user : align_up(start, align);
         uint32_t pad = user - start;
-        if (pad > len || need > len - pad)
-            continue; // does not fit
 
         uint32_t tail = len - pad - need;
         drop_block(it);
@@ -472,23 +547,25 @@ bool heap_free(uint32_t addr) {
     static const bool quarantine = recomp_env("HEAP_QUARANTINE") != nullptr;
     if (quarantine)
         return true;
-    g_free->insert(addr);
-
+    uint32_t start = addr, size = it->second.size;
     // Coalesce with the following block.
     auto next = std::next(it);
     if (next != g_blocks->end() && !next->second.used &&
         next->first == it->first + it->second.size) {
-        it->second.size += next->second.size;
+        size += next->second.size;
         drop_block(next);
     }
     // Coalesce with the preceding block.
     if (it != g_blocks->begin()) {
         auto prev = std::prev(it);
         if (!prev->second.used && prev->first + prev->second.size == it->first) {
-            prev->second.size += it->second.size;
-            drop_block(it);
+            start = prev->first;
+            size += prev->second.size;
+            drop_block(prev);
         }
     }
+    drop_block(it);
+    put_block(start, size, 0, false);
     return true;
 }
 
@@ -501,7 +578,7 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
         return 0;
     if (!size_is_sane(new_size)) {
         LOGW("heap_realloc: refusing a %u byte request, the arena is %u bytes", new_size,
-             HEAP_ARENA_BYTES);
+             g_arena_bytes);
         return 0;
     }
     auto it = g_blocks->find(addr);
@@ -559,6 +636,24 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
     return fresh;
 }
 
+std::vector<uint32_t> heap_reserve_below(uint32_t floor) {
+    std::vector<uint32_t> taken;
+    floor &= ~15u;
+    while (!g_free->empty() && *g_free->begin() < floor) {
+        const uint32_t start = *g_free->begin();
+        const uint32_t room = std::min(g_blocks->find(start)->second.size, floor - start);
+        const uint32_t block = heap_alloc(room);
+        if (!block)
+            break;
+        taken.push_back(block);
+    }
+    return taken;
+}
+
+void heap_set_top_down(bool on) {
+    g_top_down = on;
+}
+
 HeapStats heap_stats() {
     HeapStats s{};
     s.total_allocs = g_total_allocs;
@@ -585,10 +680,18 @@ HeapStats heap_stats() {
 std::string heap_check() {
     if (!g_blocks)
         return "heap not initialised";
-    uint32_t cursor = HEAP_BASE;
+    size_t region = 0;
+    uint32_t cursor = g_regions[0].base;
     bool prev_free = false;
     char buf[160];
     for (auto &kv : *g_blocks) {
+        // A region's last block ends at its end; the next block starts the
+        // next region, and free blocks either side of the gap stay apart.
+        if (cursor == g_regions[region].end && region + 1 < g_regions.size() &&
+            kv.first == g_regions[region + 1].base) {
+            cursor = g_regions[++region].base;
+            prev_free = false;
+        }
         if (kv.first != cursor) {
             snprintf(buf, sizeof buf, "gap or overlap at %08x (expected %08x)", kv.first, cursor);
             return buf;
@@ -604,8 +707,8 @@ std::string heap_check() {
         prev_free = !kv.second.used;
         cursor += kv.second.size;
     }
-    if (cursor != HEAP_LIMIT) {
-        snprintf(buf, sizeof buf, "heap ends at %08x, expected %08x", cursor, HEAP_LIMIT);
+    if (region + 1 != g_regions.size() || cursor != g_regions[region].end) {
+        snprintf(buf, sizeof buf, "heap ends at %08x, expected %08x", cursor, g_regions.back().end);
         return buf;
     }
     for (uint32_t a : *g_free) {
@@ -624,5 +727,19 @@ std::string heap_check() {
                  g_free->size(), free_count);
         return buf;
     }
+    size_t indexed_sizes = 0;
+    for (const auto &bucket : *g_free_sizes) {
+        if (bucket.second.empty())
+            return "empty free-size bucket";
+        for (uint32_t address : bucket.second) {
+            auto block = g_blocks->find(address);
+            if (!g_free->count(address) || block == g_blocks->end() ||
+                block->second.size != bucket.first)
+                return "free-size index disagrees with address index";
+            ++indexed_sizes;
+        }
+    }
+    if (indexed_sizes != free_count)
+        return "free-size index has missing blocks";
     return std::string();
 }

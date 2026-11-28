@@ -2,6 +2,8 @@
 #include "present.h"
 
 // Same mailbox, pool, retirement and metric as production; no AppKit or GPU.
+double host_present_vsync_delay_at(double now, double period, int intervals, double *guest_slot,
+                                   double *guest_period);
 void host_present_test_begin(bool automatic_ack = true, bool offscreen = false,
                              unsigned display_frames = 1);
 unsigned host_present_test_flight_count();

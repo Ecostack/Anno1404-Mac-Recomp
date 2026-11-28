@@ -749,6 +749,8 @@ bool prepare_draw(ComObj *dev) {
     D9Pipeline &pipeline = d9_pipeline(dev->id);
     std::memcpy(pipeline.vconst, state.vconst, sizeof state.vconst);
     std::memcpy(pipeline.pconst, state.pconst, sizeof state.pconst);
+    ++pipeline.const_gen[0];
+    ++pipeline.const_gen[1];
     d8::FixedPrograms fixed;
     if (!state.vertex || !state.pixel) {
         D9Pipeline generation = pipeline;

@@ -3,7 +3,7 @@
 
 The game is a directory holding game.toml (tools/build.py --game-dir). Its
 outputs (the translation, the texture pack, the apps, the logs) go under
-<game-dir>/build when the game lives outside the kit, else under the kit's
+<game-dir>/build for a real game, else under the kit's
 build/. The kit's own default is games/stub, a game that does not exist."""
 
 import argparse
@@ -33,6 +33,11 @@ TARGETS = {
     "smoke": ["pop_smoke"],
     "headless": ["pop_headless"],
     "fixture": ["pop_fixture"],
+    "runtime-tests": ["runtime_tests"],
+    "d3dx-tests": ["d3dx9_tests"],
+    "gdi-tests": ["gdi_tests"],
+    "dx-tests": ["dx_tests"],
+    "seh-tests": ["seh_tests"],
     "gen": ["recomp_gen"],
     "plugins": ["plugins"],
     "ios": ["recomp_app"],
@@ -60,13 +65,9 @@ def preset_name(preset, config, stub=False, target=None):
 
 
 def build_root_for(game_dir, root=ROOT):
-    """Outputs live beside the game when it is outside the kit, else in the kit's build/."""
-    game_dir = Path(game_dir)
-    try:
-        game_dir.relative_to(root)
-        return Path(root) / "build"
-    except ValueError:
-        return game_dir / "build"
+    """Outputs live beside a real game, and in the kit's build/ for the stub."""
+    game_dir = Path(game_dir).resolve()
+    return Path(root) / "build" if game_dir == (Path(root) / "games/stub").resolve() else game_dir / "build"
 
 
 def build_dir_for(build_root, preset):

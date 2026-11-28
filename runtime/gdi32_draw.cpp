@@ -340,8 +340,53 @@ void polyline(X86 *c) {
 void polygon(X86 *c) {
     points(c, true, false);
 }
-void polyto(X86 *c) {
-    points(c, false, true);
+// PolyBezier and PolyBezierTo: cubic segments of (control, control, end),
+// starting from the first point or from the current position. Each curve is
+// flattened into short lines; drawing straight through the control points
+// instead put spikes on every curved glyph a program outlines this way.
+void bezier(X86 *c, bool to) {
+    uint32_t dc = arg(c, 0), at = arg(c, 1), n = arg(c, 2);
+    auto *d = dc_of(dc);
+    if (!d || !at || n > GUEST_SIZE / 8 || !gm_valid(at, n * 8) || (to ? n : n - 1) % 3 ||
+        (!to && !n)) {
+        set_eax(c, 0);
+        return;
+    }
+    std::vector<std::pair<double, double>> p;
+    if (to)
+        p.emplace_back(d->pos_x, d->pos_y);
+    for (uint32_t i = 0; i < n; ++i)
+        p.emplace_back(int32_t(rd32(at + i * 8)), int32_t(rd32(at + i * 8 + 4)));
+    for (size_t i = 0; i + 3 < p.size(); i += 3) {
+        const auto &a = p[i], &b = p[i + 1], &e = p[i + 2], &f = p[i + 3];
+        const double hull = std::hypot(b.first - a.first, b.second - a.second) +
+                            std::hypot(e.first - b.first, e.second - b.second) +
+                            std::hypot(f.first - e.first, f.second - e.second);
+        const int steps = std::clamp(int(std::ceil(hull / 2)), 1, 256);
+        int32_t x0 = int32_t(std::lround(a.first)), y0 = int32_t(std::lround(a.second));
+        for (int k = 1; k <= steps; ++k) {
+            const double t = double(k) / steps, u = 1 - t;
+            const double w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t;
+            const int32_t x1 =
+                int32_t(std::lround(w0 * a.first + w1 * b.first + w2 * e.first + w3 * f.first));
+            const int32_t y1 =
+                int32_t(std::lround(w0 * a.second + w1 * b.second + w2 * e.second + w3 * f.second));
+            line(dc, x0, y0, x1, y1);
+            x0 = x1;
+            y0 = y1;
+        }
+    }
+    if (to && n) {
+        d->pos_x = int32_t(p.back().first);
+        d->pos_y = int32_t(p.back().second);
+    }
+    set_eax(c, 1);
+}
+void polybezier(X86 *c) {
+    bezier(c, false);
+}
+void polybezier_to(X86 *c) {
+    bezier(c, true);
 }
 void arc(X86 *c, bool to, bool pie) {
     uint32_t dc = arg(c, 0);
@@ -626,8 +671,8 @@ void register_draw() {
                                        G("AngleArc", 6, angle_arc),
                                        G("Chord", 9, arc_simple),
                                        G("Pie", 9, pie),
-                                       G("PolyBezier", 3, polyline),
-                                       G("PolyBezierTo", 3, polyto),
+                                       G("PolyBezier", 3, polybezier),
+                                       G("PolyBezierTo", 3, polybezier_to),
                                        G("ExtFloodFill", 5, flood),
                                        G("CreateRectRgn", 4, create_region),
                                        G("SetRectRgn", 5, set_region),

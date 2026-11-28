@@ -626,6 +626,18 @@ bool loader_load(const char *exe_path) {
     }
 
     mem_init();
+    // The heap also owns the arena above the import shims that no auxiliary
+    // module occupies: a large game outgrows the low arena while it loads a
+    // world, and modules sit at their preferred bases in the middle of it.
+    std::vector<HeapRegion> modules;
+    for (const AuxSpec &spec : g_aux_specs)
+        if (spec.size && spec.base >= GUEST_SHIM_END)
+            modules.push_back(HeapRegion{spec.base, spec.base + spec.size});
+    for (const HeapRegion &free :
+         arena_around_modules(modules, GUEST_SHIM_END, GUEST_SIZE & ~0xfffu))
+        heap_add_region(free.base, free.end);
+    if (const char *floor = recomp_env("HEAP_FLOOR"))
+        heap_reserve_below((uint32_t)strtoul(floor, nullptr, 16));
     g_base = image_base;
     g_size = size_image;
     g_entry = image_base + entry_rva;
@@ -816,6 +828,8 @@ std::string loader_hash_file(const char *path) {
     return sha256_hex(file);
 }
 
+void sched_run_free_begin(); // kernel32.cpp: parallel threads mode
+void sched_run_free_end();
 void run_entry(X86 *c) {
     if (!g_entry) {
         LOGW("run_entry: no image loaded");
@@ -850,7 +864,9 @@ void run_entry(X86 *c) {
         }
         LOGV("ran %u TLS process-attach callbacks", count);
         c->eip = g_entry;
+        sched_run_free_begin();
         recomp_run(c, g_entry);
+        sched_run_free_end();
     } else
         LOGW("guest process exited with code %u", process_exit_code());
     sched_set_guest_thread(false);
@@ -858,4 +874,20 @@ void run_entry(X86 *c) {
 
 void run_entry() {
     run_entry(&g_ctx);
+}
+
+std::vector<HeapRegion> arena_around_modules(std::vector<HeapRegion> modules, uint32_t begin,
+                                             uint32_t end) {
+    std::sort(modules.begin(), modules.end(),
+              [](const HeapRegion &a, const HeapRegion &b) { return a.base < b.base; });
+    std::vector<HeapRegion> free;
+    uint32_t at = begin;
+    for (const HeapRegion &m : modules) {
+        if (m.base > at)
+            free.push_back(HeapRegion{at, std::min(m.base, end)});
+        at = std::max(at, (m.end + 0xfffu) & ~0xfffu);
+    }
+    if (end > at)
+        free.push_back(HeapRegion{at, end});
+    return free;
 }

@@ -28,12 +28,14 @@ static uint32_t landing_runs, after_raise, final_esp, unwound_mod_esp;
 static X86 expected_cpu;
 static constexpr uint32_t LANDING = 0x0d02a080;
 static constexpr uint32_t CLEANUP = LANDING + 16, SURGERY = LANDING + 32;
-static constexpr uint32_t CALLER_RETURN = LANDING + 48;
+static constexpr uint32_t CALLER_RETURN = LANDING + 48, NESTED_LANDING = LANDING + 64;
 static uint32_t cleanup_handler, outer_handler, cleanup_runs, outer_runs, caller_runs;
+static uint32_t unwind_nested_handler;
 static uint32_t callback_sp, cleanup_reg, outer_reg;
 static bool raise_in_cleanup, unknown_sentinel;
 static void cleanup_block(X86 *c);
 static void surgery(X86 *c);
+static void nested_block(X86 *c);
 
 static uint32_t invoke(X86 *c, const char *name, std::initializer_list<uint32_t> args) {
     return guest_call(c, imports_resolve("KERNEL32.dll", name), args.begin(), (int)args.size());
@@ -64,6 +66,8 @@ static void search(X86 *c) {
 }
 
 static void continue_execution(X86 *c) {
+    if (rd32(arg(c, 0)) == 0x87654321)
+        wr32(arg(c, 2) + 0xb8, 0x12345678);
     c->r[R_EAX] = 0;
 }
 
@@ -127,6 +131,10 @@ extern "C" void recomp_call(X86 *c, uint32_t target) {
     }
     if (target == LANDING) {
         block(c);
+        return;
+    }
+    if (target == NESTED_LANDING) {
+        nested_block(c);
         return;
     }
     CHECK(imports_dispatch(c, target));
@@ -292,6 +300,30 @@ static void unwind_and_leave() {
     invoke(&c, "RtlUnwind", {0, 0, 0, 0x88});
     CHECK(visits == 2 && (flags_seen[0] & 2) && (flags_seen[1] & 2));
     CHECK(rd32(c.fs_base) == 0xffffffff && recomp_seh_pending_target() == 0);
+}
+
+static void unlink_before_stack_cleanup() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t outer = c.r[R_ESP] - 16, inner = outer - 32;
+    c.r[R_ESP] = outer;
+    registration(&c, outer, 0xffffffff, handler_search);
+    recomp_seh_frame_enter(&c);
+    c.r[R_ESP] = inner;
+    registration(&c, inner, outer, handler_search);
+    recomp_seh_frame_enter(&c);
+    c.r[R_ESP] -= 32;
+    // MSVC restores FS:[0] before popping saved registers/local storage.
+    // ESP alone cannot identify the checkpoint that is no longer linked.
+    wr32(c.fs_base, outer);
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 1);
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 1);
+    wr32(c.fs_base, 0xffffffff);
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+    recomp_seh_reset(&c);
 }
 
 static void landing() {
@@ -514,7 +546,7 @@ static void fatal_case(const char *which) {
         wr32(reg, reg);
     if (!strcmp(which, "invalid"))
         wr32(c.fs_base, HEAP_BASE);
-    if (!strcmp(which, "continue"))
+    if (!strcmp(which, "continue") || !strcmp(which, "changed-context"))
         wr32(reg + 4, handler_continue);
     if (!strcmp(which, "missing-target"))
         invoke(&c, "RtlUnwind", {reg + 12, 0, 0, 0});
@@ -522,7 +554,161 @@ static void fatal_case(const char *which) {
         invoke(&c, "RtlUnwind", {reg, 0, 0, 0});
         recomp_jump(&c, LANDING);
     }
-    invoke(&c, "RaiseException", {0x12345678, 0, 0, 0});
+    invoke(&c, "RaiseException",
+           {!strcmp(which, "changed-context") ? 0x87654321u : 0x12345678u,
+            !strcmp(which, "continue") ? 1u : 0u, 0, 0});
+}
+
+static void software_continuation() {
+    X86 c;
+    loader_init_context(&c);
+    uint32_t reg = c.r[R_ESP] - 32;
+    c.r[R_ESP] = reg;
+    registration(&c, reg, 0xffffffff, handler_continue);
+    X86 saved = c;
+    auto blocks = heap_stats().used_blocks;
+    CHECK(recomp_seh_raise(&c, 0x406d1388, 0, 0, 0) == 1);
+    CHECK(memcmp(c.r, saved.r, sizeof c.r) == 0 && c.eip == saved.eip);
+    CHECK(rd32(c.fs_base) == reg);
+    CHECK(heap_stats().used_blocks == blocks);
+    recomp_seh_reset(&c);
+}
+
+// A catch block that catches again: RtlUnwind for the outer frame arms its
+// landing, then the block's own catch unwinds to an inner frame - through an
+// import thunk's computed jump, which is no landing - and lands there. The
+// outer catch's continuation jump must still find its landing afterwards.
+static uint32_t nested_landings;
+static void nested_block(X86 *c) {
+    ++nested_landings;
+    CHECK(recomp_seh_pending_target() == 0); // the outer waits until this block is done
+    uint32_t reg = c->r[R_EBP];
+    wr32(c->fs_base, rd32(reg));
+    c->r[R_ESP] = reg + 12;
+    recomp_seh_frame_leave(c);
+    c->eip = rd32(c->r[R_ESP]);
+    c->r[R_ESP] += 4;
+    recomp_return(c);
+}
+
+static void nested_catch_inner(X86 *c, uint32_t outer) {
+    c->r[R_ESP] -= 16;
+    uint32_t inner = c->r[R_ESP];
+    wr32(inner + 12, CALLER_RETURN);
+    registration(c, inner, outer, handler_search);
+    {
+        jmp_buf *b_ = recomp_seh_frame_enter(c);
+        if (setjmp(*b_)) {
+            recomp_seh_land(c);
+            return;
+        }
+    }
+    c->r[R_ESP] -= 32;
+    invoke(c, "RtlUnwind", {inner, 0, 0, 0});
+    CHECK(recomp_seh_pending_target() == inner);
+    recomp_seh_intercept(c, GUEST_SHIM_BASE);
+    CHECK(recomp_seh_pending_target() == inner);
+    c->r[R_EBP] = inner;
+    recomp_jump(c, NESTED_LANDING);
+    CHECK(false);
+}
+
+static void nested_catch() {
+    X86 c;
+    loader_init_context(&c);
+    c.r[R_ESP] -= 12;
+    uint32_t outer = c.r[R_ESP];
+    registration(&c, outer, 0xffffffff, handler_search);
+    recomp_seh_frame_enter(&c);
+    c.r[R_ESP] -= 64;
+    invoke(&c, "RtlUnwind", {outer, 0, 0, 0});
+    CHECK(recomp_seh_pending_target() == outer);
+    nested_catch_inner(&c, outer);
+    CHECK(nested_landings == 1);
+    CHECK(rd32(c.fs_base) == outer);
+    CHECK(recomp_seh_pending_target() == outer);
+    CHECK(recomp_seh_test_waiting_landings(&c) == 0);
+    CHECK(recomp_seh_test_frame_count(&c) == 1);
+    sched_run_thread_unwind_frames();
+    CHECK(recomp_seh_pending_target() == 0);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+}
+
+// The CRT's catch path, as MSVC's __CxxFrameHandler runs it from a handler:
+// _UnwindNestedFrames saves the head, unwinds to the frame and links the
+// saved head back above it; _JumpToContinuation then unlinks one record and
+// enters the continuation. The saved head is the dispatcher's own record, so
+// the frame keeps its link - saving the frame itself would link it to itself.
+static void unwind_nested(X86 *c) {
+    uint32_t record = arg(c, 0), reg = arg(c, 1);
+    uint32_t saved = rd32(c->fs_base);
+    invoke(c, "RtlUnwind", {reg, 0, record, 0});
+    wr32(saved, rd32(c->fs_base));
+    wr32(c->fs_base, saved);
+    CHECK(saved != reg);
+    CHECK(rd32(saved) == reg);
+    CHECK(rd32(reg) == 0xffffffff);
+    wr32(c->fs_base, rd32(rd32(c->fs_base)));
+    CHECK(rd32(c->fs_base) == reg);
+    c->r[R_EBP] = reg;
+    recomp_jump(c, NESTED_LANDING);
+    CHECK(false);
+}
+
+static void unwind_nested_establishing(X86 *c) {
+    c->r[R_ESP] -= 16;
+    uint32_t reg = c->r[R_ESP];
+    wr32(reg + 12, CALLER_RETURN);
+    registration(c, reg, 0xffffffff, unwind_nested_handler);
+    {
+        jmp_buf *b_ = recomp_seh_frame_enter(c);
+        if (setjmp(*b_)) {
+            recomp_seh_land(c);
+            return;
+        }
+    }
+    c->r[R_ESP] -= 32;
+    invoke(c, "RaiseException", {0x12345678, 0, 0, 0});
+    CHECK(false);
+}
+
+static void catch_through_unwind_nested_frames() {
+    X86 c;
+    loader_init_context(&c);
+    nested_landings = 0;
+    unwind_nested_establishing(&c);
+    CHECK(nested_landings == 1);
+    CHECK(rd32(c.fs_base) == 0xffffffff);
+    CHECK(recomp_seh_pending_target() == 0);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+}
+
+// A catch block that rethrows to a handler further out unwinds past the armed
+// frame: that landing is abandoned and must never be armed again.
+static void rethrow_abandons_landing() {
+    X86 c;
+    loader_init_context(&c);
+    c.r[R_ESP] -= 12;
+    uint32_t older = c.r[R_ESP];
+    registration(&c, older, 0xffffffff, handler_search);
+    recomp_seh_frame_enter(&c);
+    c.r[R_ESP] -= 32;
+    uint32_t armed = c.r[R_ESP];
+    registration(&c, armed, older, handler_search);
+    recomp_seh_frame_enter(&c);
+    c.r[R_ESP] -= 64;
+    invoke(&c, "RtlUnwind", {armed, 0, 0, 0});
+    CHECK(recomp_seh_pending_target() == armed);
+    invoke(&c, "RtlUnwind", {older, 0, 0, 0});
+    CHECK(recomp_seh_pending_target() == older);
+    CHECK(recomp_seh_test_waiting_landings(&c) == 0);
+    nested_landings = 0;
+    nested_catch_inner(&c, older);
+    CHECK(nested_landings == 1);
+    CHECK(recomp_seh_pending_target() == older);
+    CHECK(recomp_seh_test_waiting_landings(&c) == 0);
+    sched_run_thread_unwind_frames();
+    CHECK(recomp_seh_pending_target() == 0);
 }
 
 static void teardown() {
@@ -660,27 +846,34 @@ int main(int argc, char **argv) {
         imports_alloc_trampoline("SEH.dll", "continue", continue_execution, ARGC_CDECL);
     cleanup_handler = imports_alloc_trampoline("SEH.dll", "cleanup", cleanup_accept, ARGC_CDECL);
     outer_handler = imports_alloc_trampoline("SEH.dll", "outer", outer_accept, ARGC_CDECL);
+    unwind_nested_handler =
+        imports_alloc_trampoline("SEH.dll", "unwind_nested", unwind_nested, ARGC_CDECL);
     if (diagnostic)
         return diagnostic_case(argv[1], argv[2]);
     if (argc > 1) {
         fatal_case(argv[1]);
         return 1;
     }
+    software_continuation();
     delay_load_return();
     chain_walk();
     null_call_faults();
     unwind_and_leave();
+    unlink_before_stack_cleanup();
     landing();
     adopted_landing();
     cleanup_landing(false);
     cleanup_landing(false, true);
     cleanup_landing(true);
+    nested_catch();
+    rethrow_abandons_landing();
+    catch_through_unwind_nested_frames();
     teardown();
     char exe[4096];
     CHECK(os_exe_path(exe, sizeof exe) == 0);
     chain_diagnostics(exe);
-    for (const char *which :
-         {"cycle", "invalid", "continue", "missing-target", "missing-checkpoint", "unhandled"}) {
+    for (const char *which : {"cycle", "invalid", "continue", "changed-context", "missing-target",
+                              "missing-checkpoint", "unhandled"}) {
         const char *args[] = {exe, which, nullptr};
         int64_t pid = 0;
         int code = -1;

@@ -4,6 +4,11 @@
 #include <string>
 
 void kernel32_wide_register();
+void imagehlp_register();
+void imagehlp_reset();
+void crypto_register();
+void crypto_reset();
+std::string current_directory_named();
 void create_file_named(X86 *c, const std::string &name);
 void get_file_attributes_named(X86 *c, const std::string &name);
 void set_file_attributes_named(X86 *c, const std::string &name);
@@ -14,6 +19,10 @@ void copy_file_named(X86 *c, const std::string &source, const std::string &dest)
 void find_first_named(X86 *c, const std::string &pattern, bool wide);
 void find_next(X86 *c, bool wide);
 std::string full_path_named(const std::string &name);
+// The guest's timer tick in milliseconds (15.625 unless timeBeginPeriod asked
+// for finer), and timeBeginPeriod/timeEndPeriod's bookkeeping.
+double sched_timer_period_ms();
+bool sched_timer_request(uint32_t ms, bool begin);
 void volume_information_named(X86 *c, const std::string &root, bool wide);
 void disk_free_space(X86 *c);
 void drive_type_named(X86 *c, const std::string &root);

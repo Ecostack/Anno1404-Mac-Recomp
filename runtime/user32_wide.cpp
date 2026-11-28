@@ -266,6 +266,44 @@ void load_string(X86 *c) {
     }
     set_eax(c, 0);
 }
+// LoadStringA converts the same string-table entry to the ANSI code page:
+// Latin-1 units map to themselves, anything else becomes '?'. A zero
+// capacity returns 0 here, as the ANSI form has no read-only pointer mode.
+void load_string_a(X86 *c) {
+    uint32_t id = arg(c, 1) & 0xffff, out = arg(c, 2), cap = arg(c, 3), bytes = 0;
+    set_eax(c, 0);
+    if (!out || !cap || !gm_valid(out, cap))
+        return;
+    wr8(out, 0);
+    uint32_t p = resource_data(resource_find(6, (id >> 4) + 1), &bytes), end = p + bytes;
+    for (uint32_t i = 0; p && i < 16 && end - p >= 2; ++i) {
+        uint32_t n = rd16(p);
+        p += 2;
+        if (n > (end - p) / 2)
+            return;
+        if (i == (id & 15)) {
+            n = std::min(n, cap - 1);
+            for (uint32_t k = 0; k < n; ++k) {
+                uint16_t w = rd16(p + 2 * k);
+                wr8(out + k, w < 0x100 ? (uint8_t)w : '?');
+            }
+            wr8(out + n, 0);
+            set_eax(c, n);
+            return;
+        }
+        p += n * 2;
+    }
+}
+// KL_NAMELENGTH (9) characters: the US layout, matching GetKeyboardLayout.
+void keyboard_layout_name_a(X86 *c) {
+    uint32_t out = arg(c, 0);
+    bool ok = out && gm_valid(out, 9);
+    if (ok)
+        gm_put_str(out, "00000409", 9);
+    else
+        set_last_error(87);
+    set_eax(c, ok ? 1 : 0);
+}
 void load_bitmap(X86 *c) {
     uint32_t bytes = 0, p = resource_data(resource_find(2, arg(c, 1)), &bytes);
     GdiImage image;
@@ -525,6 +563,8 @@ const ImportShim shims[] = {
     W("LoadBitmapW", 2, load_bitmap),
     W("LoadIconW", 2, load_icon),
     W("LoadStringW", 4, load_string),
+    W("LoadStringA", 4, load_string_a),
+    W("GetKeyboardLayoutNameA", 1, keyboard_layout_name_a),
     W("DrawTextW", 5, draw_text),
     W("DrawTextExW", 6, draw_text_ex),
     W("CharUpperW", 1, upper),

@@ -25,6 +25,16 @@ struct ImportShim {
     void (*fn)(X86 *); // nullptr => logging-only stub returning EAX = 0
 };
 
+// Marks a shim as safe to run without the guest baton: it touches only the
+// guest memory its arguments name and no runtime state. A thread in a parallel
+// stretch calls such an import directly instead of taking the baton back.
+void imports_mark_pure(void (*fn)(X86 *));
+// As imports_mark_pure, but a detached thread runs `free_fn` instead: a
+// variant that needs no baton. It may call imports_free_decline() and return
+// without touching the guest, and the call then takes the baton as usual.
+void imports_mark_free(void (*fn)(X86 *), void (*free_fn)(X86 *));
+void imports_free_decline();
+
 // Registers a shim table. Later registrations override earlier ones for the
 // same (dll, name); a null fn never overrides a non-null one.
 void imports_register(const ImportShim *shims, size_t count);
@@ -120,6 +130,16 @@ uint8_t imports_argc(uint32_t trampoline);
 // Runs the shim bound to `target`. Returns false when `target` is not a
 // trampoline (recomp_call then falls through to its function table).
 bool imports_dispatch(X86 *c, uint32_t target);
+
+// A seam for a device that runs some of its shims on a thread of its own.
+// classify is asked once per trampoline; 0 leaves it alone. enter runs before
+// the shim of any other class, with the guest's arguments on the stack, and
+// returns true when it took the call over, which then returns 0 to the guest.
+struct ImportDeviceGate {
+    uint8_t (*classify)(const char *desc);
+    bool (*enter)(X86 *c, void (*fn)(X86 *), uint32_t argc, uint8_t device_class);
+};
+void imports_set_device_gate(const ImportDeviceGate *gate);
 
 // Argument i of the current shim call: dword at ESP+4+4*i.
 static inline uint32_t arg(X86 *c, int i) {

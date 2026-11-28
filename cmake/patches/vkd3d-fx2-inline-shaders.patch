@@ -1,0 +1,165 @@
+--- a/libs/vkd3d-shader/fx.c
++++ b/libs/vkd3d-shader/fx.c
+@@ -280,6 +280,9 @@
+     struct vkd3d_bytecode_buffer unstructured;
+     struct vkd3d_bytecode_buffer structured;
+     struct vkd3d_bytecode_buffer objects;
++    struct vkd3d_bytecode_buffer fx2_resources;
++    uint32_t fx2_resource_count, fx2_sampler_parameter, fx2_sampler_state;
++    bool fx2_sampler_writing;
+ 
+     struct rb_tree strings;
+     struct list types;
+@@ -1909,6 +1912,8 @@
+     bool d3dbc = compile->profile->major_version < 4;
+     struct vkd3d_shader_code reflection = { 0 };
+     const struct hlsl_profile_info *profile;
++    struct hlsl_constant_defs saved_constant_defs;
++    struct hlsl_ir_var *var;
+     struct hlsl_ctx *ctx = fx->ctx;
+     struct vsir_program program;
+     int ret = 0;
+@@ -1942,7 +1947,26 @@
+ 
+     profile = ctx->profile;
+     ctx->profile = compile->profile;
++    /* Each inline shader has its own constant register namespace. Keeping the
++     * preceding shader's literal definitions can overwrite this one's uniforms. */
++    saved_constant_defs = ctx->constant_defs;
++    memset(&ctx->constant_defs, 0, sizeof(ctx->constant_defs));
++    LIST_FOR_EACH_ENTRY(var, &ctx->globals->vars, struct hlsl_ir_var, scope_entry)
++    {
++        memset(var->regs, 0, sizeof(var->regs));
++        memset(var->bind_count, 0, sizeof(var->bind_count));
++        var->first_write = var->last_read = 0;
++        var->is_read = false;
++        if (var->temp_copy)
++        {
++            memset(var->temp_copy->regs, 0, sizeof(var->temp_copy->regs));
++            var->temp_copy->first_write = var->temp_copy->last_read = 0;
++            var->temp_copy->is_read = false;
++        }
++    }
+     ret = hlsl_emit_vsir(ctx, &compile_info, compile->decl, &compile->initializers, &program, &reflection);
++    vkd3d_free(ctx->constant_defs.regs);
++    ctx->constant_defs = saved_constant_defs;
+     ctx->profile = profile;
+     if (ret < 0)
+     {
+@@ -1973,7 +1997,25 @@
+     {
+         if (type->class == HLSL_CLASS_SAMPLER)
+         {
+-            hlsl_fixme(ctx, &var->loc, "Writing fx_2_0 sampler objects initializers is not implemented.");
++            struct vkd3d_bytecode_buffer saved = fx->structured, states = {0};
++            uint32_t count;
++            if (elements_count != 1)
++            {
++                hlsl_fixme(ctx, &var->loc, "FX 2 sampler arrays are not implemented.");
++                return 0;
++            }
++            fx->structured = states;
++            fx->fx2_sampler_writing = true;
++            fx->fx2_sampler_parameter = fx->parameter_count;
++            fx->fx2_sampler_state = 0;
++            count = write_state_block((struct hlsl_ir_var *)var, i, fx);
++            states = fx->structured;
++            fx->structured = saved;
++            fx->fx2_sampler_writing = false;
++            offset = fx->unstructured.size;
++            put_u32(&fx->unstructured, count);
++            bytecode_put_bytes(&fx->unstructured, states.data, states.size);
++            vkd3d_free(states.data);
+         }
+         else
+         {
+@@ -2198,6 +2240,7 @@
+     struct hlsl_ir_node *value_node = entry->args->node;
+     struct hlsl_ctx *ctx = fx->ctx;
+     struct hlsl_ir_constant *c;
++    uint32_t sampler_index = fx->fx2_sampler_writing ? fx->fx2_sampler_state++ : 0;
+ 
+     put_u32(buffer, entry->name_id);
+     put_u32(buffer, entry->lhs_index);
+@@ -2206,6 +2249,60 @@
+ 
+     switch (value_node->type)
+     {
++        case HLSL_IR_LOAD:
++        {
++            struct hlsl_ir_load *load = hlsl_ir_load(value_node);
++            const char *name;
++            uint32_t id, len;
++            static const uint32_t pad;
++            if (!fx->fx2_sampler_writing || entry->name_id != 164 || load->src.path_len)
++            {
++                hlsl_fixme(ctx, &var->loc, "Unsupported variable assignment for state %s.", entry->name);
++                break;
++            }
++            name = load->src.var->name;
++            type = write_fx_2_parameter(load->src.var, fx);
++            id = fx->object_variable_count++;
++            value = put_u32(unstructured, id);
++            put_u32(&fx->objects, id);
++            put_u32(&fx->objects, 0);
++            len = strlen(name) + 1;
++            put_u32(&fx->fx2_resources, ~0u);
++            put_u32(&fx->fx2_resources, fx->fx2_sampler_parameter);
++            put_u32(&fx->fx2_resources, 0);
++            put_u32(&fx->fx2_resources, sampler_index);
++            put_u32(&fx->fx2_resources, 1);
++            put_u32(&fx->fx2_resources, len);
++            bytecode_put_bytes_unaligned(&fx->fx2_resources, name, len);
++            if (len % 4)
++                bytecode_put_bytes_unaligned(&fx->fx2_resources, &pad, 4 - len % 4);
++            ++fx->fx2_resource_count;
++            break;
++        }
++        case HLSL_IR_COMPILE:
++        {
++            struct vkd3d_shader_code code = {0};
++            uint32_t id;
++
++            /* Legacy effects store an inline shader as a typed object id,
++             * with its bytecode in the same object table as shader parameters. */
++            if (!compile_shader(hlsl_ir_compile(value_node), fx, &code))
++                break;
++            type = put_u32(unstructured, hlsl_sm1_base_type(value_node->data_type,
++                    false, HLSL_SAMPLER_DIM_GENERIC));
++            put_u32(unstructured, get_fx_2_type_class(value_node->data_type));
++            put_u32(unstructured, 0); /* Name */
++            put_u32(unstructured, 0); /* Semantic */
++            put_u32(unstructured, 0); /* Not an array */
++            id = fx->object_variable_count++;
++            value = put_u32(unstructured, id);
++            put_u32(&fx->objects, id);
++            put_u32(&fx->objects, code.size);
++            bytecode_put_bytes(&fx->objects, code.code, code.size);
++            ++fx->shader_count;
++            vkd3d_shader_free_shader_code(&code);
++            break;
++        }
+         case HLSL_IR_CONSTANT:
+         {
+             type = write_fx_2_state_type(entry, fx);
+@@ -2264,10 +2361,10 @@
+     write_fx_2_parameters(&fx);
+     write_techniques(ctx->globals, &fx);
+     put_u32(structured, fx.object_variable_count - 1);
+-    put_u32(structured, 0); /* Resource count */
++    put_u32(structured, fx.fx2_resource_count);
+ 
+     bytecode_put_bytes(structured, fx.objects.data, fx.objects.size);
+-    /* TODO: resources */
++    bytecode_put_bytes(structured, fx.fx2_resources.data, fx.fx2_resources.size);
+ 
+     set_u32(structured, parameter_count, fx.parameter_count);
+     set_u32(structured, object_count, fx.object_variable_count);
+@@ -2283,6 +2380,7 @@
+     vkd3d_free(fx.unstructured.data);
+     vkd3d_free(fx.structured.data);
+     vkd3d_free(fx.objects.data);
++    vkd3d_free(fx.fx2_resources.data);
+ 
+     if (!fx.technique_count)
+         hlsl_error(ctx, &ctx->location, VKD3D_SHADER_ERROR_HLSL_MISSING_TECHNIQUE, "No techniques found.");

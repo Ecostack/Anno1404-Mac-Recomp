@@ -1,0 +1,202 @@
+# GOG 2.01 v3 Venice profile. The game section starts from the base game's
+# settings; addresses are Addon.exe's own, not Anno4.exe's.
+[game]
+id = "anno1404-venice-gog"
+name = "Anno 1404 Venice"
+app_name = "Anno1404VeniceRecomp"
+# Venice shares the base game's data folder. Their saves stay in separate
+# Documents folders, as on Windows.
+profile_name = "Anno1404Recomp"
+bundle_id = "local.anno1404.venice.recomp"
+executable = "Addon.exe"
+sha256 = "6ecfb86af68bca02808c48c0062c99a8a06eb768a05523b5f19db12fb540e198"
+image_base = 0x00400000
+entry_point = 0x00edb918
+heap_base = 0x01400000
+# As much as the runtime allows: Windows gives this Large Address Aware game
+# 4 GB, and the heap runs on above granny2.dll at 0x50000000.
+guest_size = 0xf0000000
+# Exact sleeps. Windows' 15.625 ms tick was tried: the main thread also
+# waits with Sleep(1), and the frame rate fell from about 7 to about 3.
+timer_resolution_ms = 0
+# FUN_009f42b0 (FUN_009683b0 in the base game) animates a batch of up to 50
+# skinned objects (Granny sampling
+# and CPU skinning) on a worker thread. It shares data with other threads only
+# through imports and LOCK-prefixed instructions, so it runs beside the baton
+# holder as it would on a second core. RECOMP_PARALLEL_ENTRIES="" turns it off.
+parallel_entries = [0x009f42b0]
+# Anno starts one job worker per reported processor. In a dense city the main
+# thread blocks on its skinning jobs: over a fixed zoomed-out view four gave
+# 49 fps, six 52.5 and ten 51.8. RECOMP_PROCESSORS overrides it.
+processors = 6
+# Every guest thread runs guest code on its own core; the baton is a lock
+# taken only around imports. Normal play went from about 15 to about 50 fps,
+# and a 20-minute soak ran clean. RECOMP_THREADING=cooperative turns it off.
+threading = "parallel"
+# The main loop ends each frame with Sleep(1), which cost about 1.25 ms of a
+# 13 ms frame; with threads in parallel it shares no core. 100 us took it
+# from about 72 to 93 fps in the Quickstart harbour.
+main_sleep1_us = 100
+# Granny takes its SSE skinning path when CPUID reports SSE: thread-safe and
+# not on the emulated x87. Without it the animation workers had to take turns
+# in Granny, and a busy city waited on them. The game keeps seeing no SSE.
+sse_modules = ["granny2.dll"]
+# Direct3D calls that need no answer run on a device thread. Over a fixed
+# zoomed-out view it went from 53 to 64 fps, and 22 quicksave and quickload
+# cycles ran clean. RECOMP_D3D9_DEFERRED=0 turns it off.
+d3d9_deferred = true
+# Direct3D 9 offers only the current mode without this list.
+display_modes = [[1024, 768], [1152, 864], [1280, 720], [1280, 800], [1280, 960],
+                 [1366, 768], [1440, 900], [1600, 900], [1680, 1050], [1920, 1080],
+                 [1920, 1200], [2560, 1440], [2560, 1600], [3840, 2160]]
+guest_root = 'C:\GOG Games\Anno 1404 Gold Edition'
+developer_exe = "original/Addon.exe"
+windows_version = "6.1"
+
+[translate]
+function_alignment = 16
+# Flags follow the control-flow graph, and a CALL defines them and a RET
+# ends them: MSVC code never reads flags across a call or a return, and most
+# flag writes are then dead.
+flag_liveness = "cfg-ret"
+listings = "analysis/decompiled/Addon.exe"
+globals = "globals.toml"
+# No game-specific animation or timing hooks have been identified yet.
+animation_counter = 0
+volatile_reads = []
+# Targets the listings miss, carried over from the base game's by
+# tools/match_functions.py and tools/map_bytes.py; the first run reached three.
+entry_points = [0x00edb918, 0x0051577f, 0x00456ed0, 0x00458ca0,
+                0x00ef818f, 0x00ef6685, 0x00f0a4c6, 0x00eecee0, 0x00ae6650,
+                0x00edd652,
+                # Venice's own, reached by the menus at run time.
+                0x00f34c4a, 0x00f36e0c, 0x00f36e2c,
+                # A CRT scanner (_input_l family) two sscanf wrappers push as an
+                # argument; unaligned after a RET, so no listing or scan finds it.
+                0x00ee61fa]
+
+[controls]
+default_layout = "hidden"
+pad = "off"
+
+[setup]
+ghidra_version = "12.2"
+analysis = "full"
+required_dirs = ["maindata", "bin", "addon"]
+
+[bundle]
+exclude = ["__redist", "__support", "unins000.exe", "unins000.dat"]
+
+[launcher]
+title = "Anno 1404 Venice"
+store = "https://www.gog.com/game/anno_1404_gold_edition"
+install_names = ["Anno 1404 Gold Edition"]
+gog_ids = ["1440426004"]
+
+# The game's own default, DirectXVersion 0, stops a new install with "Failed
+# to initialize DirectX!". The kit runs it on Direct3D 9.
+[profile.seed]
+"AppData/Ubisoft/Anno1404Addon/Config/Engine.ini" = "<InitFile><DirectXVersion>9</DirectXVersion></InitFile>\n"
+"Documents/" = ""
+"Temp/" = ""
+
+[mods]
+builtin = "none"
+
+[modules.aux.granny2]
+name = "granny2.dll"
+path = "original/bin/granny2.dll"
+sha256 = "a1f1fefb47240f29d71d7ebfa3d756681ac1fa111ddbcf1fb9db96398f89a799"
+base = 0x50000000
+size = 0x0009a000
+listings = "analysis/decompiled/granny2.dll"
+function_alignment = 16
+
+# Venice loads NetComEngine3.dll at startup and stops if it cannot. The real DLL
+# needs msvcr80 and msvcp80, which the game does not ship, and only multiplayer
+# uses it, so these stand in. tools/stub_exports.py writes this table.
+[imports.stubs."NetComEngine3.dll"]
+"??0CNetComEngine3@netcom3@rd@@QAE@PBG@Z" = 1
+"??0NetCom3Test@@QAE@XZ" = 0
+"??1CNetComEngine3@netcom3@rd@@QAE@XZ" = 0
+"??1NetCom3Test@@QAE@XZ" = 0
+"?AddChatLine@CNetComEngine3@netcom3@rd@@QAEXHHPBG@Z" = 3
+"?AddNetComMessage@CNetComEngine3@netcom3@rd@@QAEXPBH@Z" = 1
+"?BeforeGameTick@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?ConnectToInternetChat@CNetComEngine3@netcom3@rd@@QAE_NPBG@Z" = 1
+"?ConnectToInternetLobby@CNetComEngine3@netcom3@rd@@QAE?AW4InternetLoginResult@123@PBG00@Z" = 3
+"?CreateSession@CNetComEngine3@netcom3@rd@@QAE_NPBG0@Z" = 2
+"?DropNextGameLobbyCommand@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?ExecuteGameLobbyCommand@CNetComEngine3@netcom3@rd@@QAEXPBXI@Z" = 2
+"?ForceKickPlayer@CNetComEngine3@netcom3@rd@@QAEXH@Z" = 1
+"?GetClientInfo@CNetComEngine3@netcom3@rd@@QAE_NHPAXI@Z" = 3
+"?GetFileTransferProgressInPercent@CNetComEngine3@netcom3@rd@@QAEHH@Z" = 1
+"?GetGameSettings@CNetComEngine3@netcom3@rd@@QBEPBXXZ" = 0
+"?GetGameSettingsSize@CNetComEngine3@netcom3@rd@@QBEIXZ" = 0
+"?GetInputBandwidth@NetCom3Test@@QAEHXZ" = 0
+"?GetInputDelay@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetInputJitter@NetCom3Test@@QAEHXZ" = 0
+"?GetInputLatency@NetCom3Test@@QAEHXZ" = 0
+"?GetInputPacketDropProbability@NetCom3Test@@QAEHXZ" = 0
+"?GetInternetChatParticipant@CNetComEngine3@netcom3@rd@@QBEPBGH@Z" = 1
+"?GetInternetChatParticipantsCount@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetInternetConnectionErrorCode@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetJoinSessionErrorCode@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetKickReason@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetNetComMessage@CNetComEngine3@netcom3@rd@@QBEPBHH@Z" = 1
+"?GetNetComMessagesCount@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetNextChatLine@CNetComEngine3@netcom3@rd@@QAE_NAAH0PAGH@Z" = 4
+"?GetNextGameLobbyCommand@CNetComEngine3@netcom3@rd@@QBEPBXXZ" = 0
+"?GetNextGameLobbyCommandSize@CNetComEngine3@netcom3@rd@@QBEIXZ" = 0
+"?GetNextInternetChatMessageSender@CNetComEngine3@netcom3@rd@@QBEPBGXZ" = 0
+"?GetNextInternetChatMessageSenderAccountName@CNetComEngine3@netcom3@rd@@QBEPBGXZ" = 0
+"?GetNextInternetChatMessageText@CNetComEngine3@netcom3@rd@@QBEPBGXZ" = 0
+"?GetNextNotification@CNetComEngine3@netcom3@rd@@QAE_NAAW4NetworkNotification@123@AAH@Z" = 2
+"?GetOutputBandwidth@NetCom3Test@@QAEHXZ" = 0
+"?GetOutputJitter@NetCom3Test@@QAEHXZ" = 0
+"?GetOutputLatency@NetCom3Test@@QAEHXZ" = 0
+"?GetOutputPacketDropProbability@NetCom3Test@@QAEHXZ" = 0
+"?GetPerformanceCounters@CNetComEngine3@netcom3@rd@@QAE?AUNETCOM3PERFCOUNT@123@XZ" = 1
+"?GetPlayerGameLobbyData@CNetComEngine3@netcom3@rd@@QBEPBXH@Z" = 1
+"?GetPlayerGameLobbyDataSize@CNetComEngine3@netcom3@rd@@QBEIH@Z" = 1
+"?GetPlayerName@CNetComEngine3@netcom3@rd@@QBEPBGH@Z" = 1
+"?GetPlayersCount@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetPlayersNetComID@CNetComEngine3@netcom3@rd@@QBEHH@Z" = 1
+"?GetSessionDescriptionAttribute@CNetComEngine3@netcom3@rd@@QBEPBGHPBG@Z" = 2
+"?GetSessionName@CNetComEngine3@netcom3@rd@@QBEPBGH@Z" = 1
+"?GetSessionsCount@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetSpeedIndicator@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetStationID@CNetComEngine3@netcom3@rd@@UBEHXZ" = 0
+"?GetSteppedCount@CNetComEngine3@netcom3@rd@@QBEHXZ" = 0
+"?GetUpdateInternetChatParticipantListState@CNetComEngine3@netcom3@rd@@QBE?AW4ContextState@123@XZ" = 0
+"?GetUpdateSessionsListState@CNetComEngine3@netcom3@rd@@QBE?AW4ContextState@123@XZ" = 0
+"?GetUsername@CNetComEngine3@netcom3@rd@@QBEPBGXZ" = 0
+"?IsConnected@CNetComEngine3@netcom3@rd@@QBE_NH@Z" = 1
+"?IsConnectedToInternetChat@CNetComEngine3@netcom3@rd@@QBE_NXZ" = 0
+"?IsHost@CNetComEngine3@netcom3@rd@@QBE_NXZ" = 0
+"?IsInternetChatMessageAvailable@CNetComEngine3@netcom3@rd@@QBE_NXZ" = 0
+"?IsKicked@CNetComEngine3@netcom3@rd@@QBE_NXZ" = 0
+"?IsSessionCreatorPresent@CNetComEngine3@netcom3@rd@@QBE_NXZ" = 0
+"?JoinSession@CNetComEngine3@netcom3@rd@@QAE?AW4JoinResult@123@HPBG@Z" = 2
+"?JoinSession@CNetComEngine3@netcom3@rd@@QAE_NPBG0@Z" = 2
+"?KickPlayer@CNetComEngine3@netcom3@rd@@QAEXHH@Z" = 2
+"?LeaveGame@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?LeaveInternetChat@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?PopNextInternetChatMessage@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?ResetUpdateInternetChatParticipantListState@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?ResetUpdateSessionsListState@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?SendInternetChatMessage@CNetComEngine3@netcom3@rd@@QAEXPBG@Z" = 1
+"?SetCheckTransferFileInterface@CNetComEngine3@netcom3@rd@@QAEXPAVCheckTransferFileInterface@23@@Z" = 1
+"?SetClientInfo@CNetComEngine3@netcom3@rd@@QAEXPAXI@Z" = 2
+"?SetDownloadFolder@CNetComEngine3@netcom3@rd@@QAEXPBG@Z" = 1
+"?SetGameSettings@CNetComEngine3@netcom3@rd@@QAEXPBXI@Z" = 2
+"?SetPlayerGameLobbyData@CNetComEngine3@netcom3@rd@@QAEXPBXI@Z" = 2
+"?SetSessionDescriptionAttribute@CNetComEngine3@netcom3@rd@@QAEXPBG0@Z" = 2
+"?StartSimulation@CNetComEngine3@netcom3@rd@@QAE_NHHH@Z" = 3
+"?TryGameTick@CNetComEngine3@netcom3@rd@@QAE?AW4GameTickResult@123@XZ" = 0
+"?UpdateGameSettings@CNetComEngine3@netcom3@rd@@QAE_NXZ" = 0
+"?UpdateInternetChatParticipantList@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?UpdatePlayersList@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?UpdateSessionsList@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?cancelTransfer@CNetComEngine3@netcom3@rd@@QAEXXZ" = 0
+"?sendFile@CNetComEngine3@netcom3@rd@@QAE_NPBGH@Z" = 2

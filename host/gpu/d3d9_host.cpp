@@ -120,9 +120,38 @@ struct Command {
     std::function<void()> *call = nullptr; // Op::Call: run on the render thread
 };
 
+// Bytes appended without zero-filling first: a vector's resize cleared
+// every byte a draw or buffer upload was about to overwrite.
+struct ByteBuf {
+    std::unique_ptr<uint8_t[]> p;
+    size_t n = 0, cap = 0;
+    size_t size() const {
+        return n;
+    }
+    const uint8_t *data() const {
+        return p.get();
+    }
+    void clear() {
+        n = 0;
+    }
+    uint8_t *grow(size_t more) {
+        if (n + more > cap) {
+            const size_t want = std::max(n + more, cap * 2);
+            std::unique_ptr<uint8_t[]> q(new uint8_t[want]);
+            if (n)
+                memcpy(q.get(), p.get(), n);
+            p = std::move(q);
+            cap = want;
+        }
+        uint8_t *at = p.get() + n;
+        n += more;
+        return at;
+    }
+};
+
 struct Batch {
     std::vector<Command> commands;
-    std::vector<uint8_t> bytes;
+    ByteBuf bytes;
     // The last draw's state tables in `bytes`, reused while the version holds.
     uint64_t state_version = 0;
     size_t state_at = 0;
@@ -133,10 +162,8 @@ struct Batch {
     }
     size_t put(const void *p, size_t n) {
         size_t at = bytes.size();
-        if (n) {
-            const uint8_t *s = (const uint8_t *)p;
-            bytes.insert(bytes.end(), s, s + n); // no zero fill first
-        }
+        if (n)
+            memcpy(bytes.grow(n), p, n);
         return at;
     }
 };

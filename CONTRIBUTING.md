@@ -11,14 +11,15 @@ portable tests and mod examples. Open an issue before a large architecture chang
   and Ninja come from `requirements-dev.txt`.
 - Native builds on Linux: clang, lld and GNU make
   (`apt-get install clang lld build-essential`), plus SDL's platform headers
-  listed in `.github/workflows/checks.yml`. FFmpeg builds from source; no
+  (see SDL's `docs/README-linux.md`). FFmpeg builds from source; no
   FFmpeg development package is needed.
 - Native builds on Windows: LLVM's clang and a Visual Studio developer
   command prompt for the Windows SDK. On Windows, use `.venv/Scripts/python.exe`
   in place of `.venv/bin/python` in the commands below.
-- First translation: [Ghidra 12.1.3](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.1.3_build).
-- A Java runtime compatible with that Ghidra distribution. The documented setup
-  was tested with OpenJDK 26.0.1; set `JAVA_HOME` to the JDK directory.
+- Ghidra, only for a game profile without function tables (`games/<id>/functions/`)
+  or with `tools/setup.py --ghidra`: the release its `[setup] ghidra_version` names
+  (Anno 1404: 12.2; the kit default: [12.1.3](https://github.com/NationalSecurityAgency/ghidra/releases/tag/Ghidra_12.1.3_build)),
+  and a Java runtime it accepts, with `JAVA_HOME` set to the JDK directory.
 - Your own supported installation of the game you are building. Its
   `game.toml` names the executable and its SHA-256; the loader refuses other
   binaries because translated addresses and data layouts are tied to that

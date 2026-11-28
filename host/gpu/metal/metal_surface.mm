@@ -2,10 +2,13 @@
 // the layer a test uses when it has no window.
 #include "metal_device.h"
 
+#import <QuartzCore/QuartzCore.h>
+
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
 #else
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #endif
 #include <SDL3/SDL.h>
@@ -14,24 +17,47 @@
 namespace gpu {
 
 double MetalDevice::refresh_period(Swapchain s) {
+    CAMetalLayer *layer = nil;
+    const double now = CACurrentMediaTime();
     {
         std::lock_guard lock(mutex_);
-        if (swapchains_.find(s.id) == swapchains_.end())
+        auto it = swapchains_.find(s.id);
+        if (it == swapchains_.end())
             return 1.0 / 60;
+        if (it->second.period_at >= 0 && now - it->second.period_at < 1.0)
+            return it->second.period;
+        layer = it->second.layer;
     }
     double hz = 0;
 #if TARGET_OS_IPHONE
+    (void)layer;
     hz = [UIScreen mainScreen].maximumFramesPerSecond;
 #else
-    // The layer does not know its display; the main display's rate is what the
-    // AppKit host's CVDisplayLink reported for a single-display machine. Apple
-    // laptops report 0 for an adaptive panel, which reads as 60.
-    if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID())) {
-        hz = CGDisplayModeGetRefreshRate(mode);
-        CGDisplayModeRelease(mode);
-    }
+    // The screen the window is on, else the main one. An adaptive (ProMotion)
+    // panel reports no display-mode rate, and reading that as 60 paced every
+    // present to 60 Hz on a 120 Hz screen; the screen's own maximum is right.
+    NSScreen *screen = nil;
+    id delegate = layer.delegate;
+    if ([delegate isKindOfClass:[NSView class]])
+        screen = ((NSView *)delegate).window.screen;
+    if (!screen)
+        screen = [NSScreen mainScreen];
+    if (@available(macOS 12.0, *))
+        hz = screen ? (double)screen.maximumFramesPerSecond : 0.0;
+    if (hz <= 1.0)
+        if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID())) {
+            hz = CGDisplayModeGetRefreshRate(mode);
+            CGDisplayModeRelease(mode);
+        }
 #endif
-    return hz > 1.0 ? 1.0 / hz : 1.0 / 60;
+    const double period = hz > 1.0 ? 1.0 / hz : 1.0 / 60;
+    std::lock_guard lock(mutex_);
+    auto it = swapchains_.find(s.id);
+    if (it != swapchains_.end()) {
+        it->second.period = period;
+        it->second.period_at = now;
+    }
+    return period;
 }
 
 void *metal_native_surface_for_window(void *sdl_window) {

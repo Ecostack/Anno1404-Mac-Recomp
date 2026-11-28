@@ -5,7 +5,12 @@
 #include "profile.h"
 #include "mods_seam.h"
 #include "intrinsics.h"
+void sched_attach(); // leaves a parallel stretch (kernel32.cpp)
+bool sched_thread_detached();
 #include "game_config.h"
+#include <cctype>
+#include <mutex>
+#include <string>
 #include "discovery.h"
 #include "interp.h"
 #include "loader.h"
@@ -83,11 +88,39 @@ int32_t module_index(const RecompModule *m, uint32_t target) {
     }
     return (lo < m->func_count && m->func_addrs[lo] == target) ? (int32_t)lo : -1;
 }
+// target << 32 | index + 1 of a function a module call found. Calls into an
+// auxiliary module are indirect, and Granny makes enough of them that the
+// search above was 7% of a skinning worker. A slot is one word, so threads
+// racing for it see either entry whole; a target belongs to one module, and a
+// module's table never changes.
+const uint32_t MODULE_CALL_CACHE_SLOTS = 1u << 12;
+uint64_t g_module_call_cache[MODULE_CALL_CACHE_SLOTS];
+inline int32_t module_index_cached(const RecompModule *m, uint32_t target) {
+    uint64_t &slot =
+        g_module_call_cache[(target >> 4 ^ target >> 16) & (MODULE_CALL_CACHE_SLOTS - 1)];
+    const uint64_t seen = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+    if (seen >> 32 == target && (uint32_t)seen)
+        return (int32_t)(uint32_t)seen - 1;
+    const int32_t i = module_index(m, target);
+    if (i >= 0)
+        __atomic_store_n(&slot, (uint64_t)target << 32 | (uint32_t)(i + 1), __ATOMIC_RELAXED);
+    return i;
+}
 } // namespace
 
 extern "C" {
 
 const int recomp_resumable_stacks = RECOMP_RESUMABLE_STACKS;
+
+uint32_t recomp_call_return_cache[1u << RECOMP_CALL_RETURN_CACHE_BITS];
+
+void recomp_return_slow(X86 *c) {
+    if (recomp_is_any_call_return(c->eip))
+        return;
+    if ((c->eip >= GUEST_SHIM_BASE && c->eip < GUEST_SHIM_END) || recomp_index_of(c->eip) >= 0 ||
+        recomp_module_lookup(c->eip) >= 0)
+        recomp_call(c, c->eip);
+}
 
 // A switched guest stack owns its saved registers and return address. A
 // generated CALL propagates a mismatched EIP here instead of continuing in
@@ -141,13 +174,41 @@ int recomp_module_is_call_return(uint32_t target) {
     }
     return lo < m->call_return_count && m->call_returns[lo] == target;
 }
+// Threads in parallel stretches take turns inside auxiliary modules. Granny's
+// x87 skinning keeps its blended matrix in globals, so two workers deforming
+// at once corrupt each other's vertices; on the SSE path a real CPU takes
+// that cannot happen, and a module in [game] sse_modules is told about SSE. Only detached threads
+// take the lock, so a thread waiting for it never holds the baton that the
+// holder may need for an import.
+static std::mutex g_module_turn;
+static __thread uint32_t t_module_depth = 0;
+static bool cpuid_reports_sse(uint32_t eip);
+// A module CPUID reports SSE to skins on its SSE path, which keeps no shared
+// scratch: its workers need not take turns, as on a real CPU they do not.
+static bool module_takes_turns(const RecompModule *m) {
+    static const RecompModule *const sse = [] {
+        for (uint32_t i = 0; i < recomp_module_count(); ++i)
+            if (const RecompModule *mm = recomp_module_at(i); cpuid_reports_sse(mm->base))
+                return mm;
+        return (const RecompModule *)nullptr;
+    }();
+    return m != sse;
+}
+
 int recomp_module_call(X86 *c, uint32_t target) {
     const RecompModule *m = recomp_module_containing(target);
     if (!m)
         return 0;
-    int32_t i = module_index(m, target);
+    int32_t i = module_index_cached(m, target);
     if (i < 0)
         return 0;
+    // A module that takes no turns skips the two thread-locals below too.
+    const bool turns = module_takes_turns(m);
+    const bool turn = turns && t_module_depth == 0 && sched_thread_detached();
+    if (turn)
+        g_module_turn.lock();
+    if (turns)
+        ++t_module_depth;
 #ifdef RECOMP_NO_HOOKS
     m->base_ptrs[i](c);
 #else
@@ -156,6 +217,10 @@ int recomp_module_call(X86 *c, uint32_t target) {
     else
         m->base_ptrs[i](c);
 #endif
+    if (turns)
+        --t_module_depth;
+    if (turn)
+        g_module_turn.unlock();
     return 1;
 }
 
@@ -198,6 +263,7 @@ void recomp_shim_call(X86 *c, uint32_t target) {
 // shim. Almost always a translator bug or an uninitialised function pointer,
 // so it is logged with the target and the guest continues with EAX = 0.
 void recomp_unknown_call(X86 *c, uint32_t target) {
+    sched_attach();
     if (recomp_run_thunk(c, target))
         return;
     // Code no translation covers runs in the interpreter when every
@@ -268,6 +334,7 @@ void recomp_unknown_call(X86 *c, uint32_t target) {
 // this raises #DE; there is no SEH here, so it is reported and the registers
 // are left untouched.
 void recomp_div_error(X86 *c, uint32_t addr) {
+    sched_attach();
     LOGW("divide error at %08x (EAX=%08x EDX=%08x)", addr, c->r[R_EAX], c->r[R_EDX]);
 }
 
@@ -279,6 +346,7 @@ void recomp_div_error(X86 *c, uint32_t addr) {
 // and looped on the same node with no call into the runtime at all, until the
 // watchdog ended the run three minutes later.
 void recomp_null_access(uint32_t addr, int write) {
+    sched_attach();
     // Reached only in a build made with -DRECOMP_NULL_CHECKS=1; see x86.h for
     // why the check is not in every build.
     //
@@ -330,6 +398,7 @@ void recomp_null_access(uint32_t addr, int write) {
 // The CPUID below advertises neither extension, so only a guest that skips the
 // CPUID check gets here; continuing would compute garbage, so this is fatal.
 void recomp_unmodelled(X86 *c, uint32_t addr) {
+    sched_attach();
     LOGW("unmodelled SSE instruction at %08x (ESP=%08x, return=%08x): the guest used a "
          "CPU extension recomp_cpuid does not advertise",
          addr, c->r[R_ESP], rd32(c->r[R_ESP]));
@@ -339,6 +408,7 @@ void recomp_unmodelled(X86 *c, uint32_t addr) {
 // INT3: a breakpoint no debugger will handle. On Windows that is an unhandled
 // exception, so the process ends; so does this one, with the address.
 void recomp_breakpoint(X86 *c, uint32_t addr) {
+    sched_attach();
     LOGW("INT3 at %08x (ESP=%08x, return=%08x): breakpoint reached, stopping", addr, c->r[R_ESP],
          rd32(c->r[R_ESP]));
     abort();
@@ -359,6 +429,33 @@ void recomp_rdtsc(X86 *c) {
 // Deterministic CPUID per the plan: GenuineIntel, family 6, model 3, and only
 // FPU, TSC and CMOV. No MMX, so the guest cannot pick a path the translator
 // does not cover.
+// [game] sse_modules (RECOMP_SSE_MODULES): the auxiliary modules this CPUID
+// reports SSE to, by name; the translation sets EIP to the CPUID itself.
+static bool cpuid_reports_sse(uint32_t eip) {
+    static const std::string list = [] {
+#ifdef RECOMP_SSE_MODULES
+        std::string v = RECOMP_SSE_MODULES;
+#else
+        std::string v;
+#endif
+        if (const char *e = recomp_env("SSE_MODULES"))
+            v = e;
+        return "," + v + ",";
+    }();
+    if (list.size() <= 2)
+        return false;
+    const RecompModule *m = recomp_module_containing(eip);
+    if (!m)
+        return false;
+    std::string name = m->name;
+    for (char &ch : name)
+        ch = (char)tolower((unsigned char)ch);
+    std::string lower = list;
+    for (char &ch : lower)
+        ch = (char)tolower((unsigned char)ch);
+    return lower.find("," + name + ",") != std::string::npos;
+}
+
 void recomp_cpuid(X86 *c) {
     switch (c->r[R_EAX]) {
     case 0:
@@ -372,6 +469,8 @@ void recomp_cpuid(X86 *c) {
         c->r[R_EBX] = 0;
         c->r[R_ECX] = 0;
         c->r[R_EDX] = 0x00008011; // FPU | TSC | CMOV, nothing else
+        if (cpuid_reports_sse(c->eip))
+            c->r[R_EDX] |= 0x03000000u; // FXSR | SSE: translated packed SSE
         break;
     default:
         c->r[R_EAX] = c->r[R_EBX] = c->r[R_ECX] = c->r[R_EDX] = 0;
@@ -403,11 +502,13 @@ void recomp_sti(X86 *c) {
     log_once("sti", "STI ignored");
 }
 void recomp_hlt(X86 *c) {
+    sched_attach();
     (void)c;
     log_once("hlt", "HLT ignored");
 }
 
 void recomp_int(X86 *c, uint32_t vec) {
+    sched_attach();
     LOGW("INT %02x at EIP %08x: no interrupt handling, continuing", vec, c->eip);
 }
 
@@ -416,6 +517,7 @@ void recomp_int(X86 *c, uint32_t vec) {
 // forms and why the two-call one is correct.
 // ---------------------------------------------------------------------------
 jmp_buf *recomp_setjmp_prepare(X86 *c) {
+    sched_attach();
     uint32_t buf = rd32(c->r[R_ESP] + 4); // cdecl argument 0
     SetjmpRecord *&rec = setjmps()[buf];
     if (!rec)
@@ -454,6 +556,7 @@ void recomp_setjmp(X86 *c) {
 }
 
 void recomp_longjmp(X86 *c) {
+    sched_attach();
     uint32_t buf = rd32(c->r[R_ESP] + 4);
     int value = (int)rd32(c->r[R_ESP] + 8);
     auto it = setjmps().find(buf);

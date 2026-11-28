@@ -3,6 +3,7 @@
 #include "user32_internal.h"
 #include "memory.h"
 #include "win32.h"
+#include "imports.h"
 #include "gdi_image.h"
 #include <algorithm>
 #include <set>
@@ -436,6 +437,7 @@ void set_active(X86 *c) {
 void foreground(X86 *c) {
     if (find_window(arg(c, 0))) {
         active = arg(c, 0);
+        host_request_window_activation(active);
         set_eax(c, 1);
     } else
         set_eax(c, 0);
@@ -1482,6 +1484,10 @@ const ImportShim shims[] = {
 } // namespace
 void user32_vcl_register() {
     imports_register(shims, sizeof(shims) / sizeof(shims[0]));
+    // Arithmetic on the rectangles named, so a free-running thread calls it
+    // directly. This registration replaces user32_rects' pure IntersectRect,
+    // which Anno 1404's workers call about 25,000 times a second.
+    imports_mark_pure(intersect_rect);
 }
 
 // Menus attached to an owned window retire with it; detached menus stay caller-owned.

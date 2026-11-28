@@ -34,12 +34,21 @@ struct D9ShaderBytes {
 };
 
 struct D9Pipeline {
-    D9ShaderBytes vs, ps;                // bound shader bytecode, empty for none
-    uint64_t vs_key = 0, ps_key = 0;     // d9sh::code_key of each, 0 for none
-    float vconst[256][4] = {};           // vertex shader float registers
-    float pconst[32][4] = {};            // pixel shader float registers
-    uint32_t sampler_tex[16] = {};       // COM object id of the texture per sampler
-    uint32_t sampler_state[16][14] = {}; // D3DSAMPLERSTATETYPE, indexed as the enum
+    D9ShaderBytes vs, ps;            // bound shader bytecode, empty for none
+    uint64_t vs_key = 0, ps_key = 0; // d9sh::code_key of each, 0 for none
+    // The programs' highest constant registers, for the keys they were read
+    // for: every draw needs them, and the program cache takes a lock.
+    uint64_t vs_max_key = 0, ps_max_key = 0;
+    uint32_t vs_max_const = 0, ps_max_const = 0;
+    // Bumped by whoever writes the float registers, [0] vertex and [1] pixel:
+    // a binder whose number still matches knows they hold what it left there.
+    uint64_t const_gen[2] = {1, 1};
+    float vconst[256][4] = {}; // vertex shader float registers
+    float pconst[32][4] = {};  // pixel shader float registers
+    // Per sampler: 0-15 the pixel samplers, 16-19 the vertex samplers
+    // (D3DVERTEXTEXTURESAMPLER0-3, Direct3D stages 257-260).
+    uint32_t sampler_tex[20] = {};       // COM object id of the texture per sampler
+    uint32_t sampler_state[20][14] = {}; // D3DSAMPLERSTATETYPE, indexed as the enum
     uint32_t rs[256] = {};               // render states, by D3DRENDERSTATETYPE
     bool rs_set[256] = {};
     // Changes whenever sampler_state, rs or rs_set may have: a draw passes it
@@ -57,6 +66,10 @@ struct D9Pipeline {
     // What the device draws from and into, by object id.
     struct Stream {
         uint32_t vb = 0, offset = 0, stride = 0;
+        // SetStreamSourceFreq: 1, or D3DSTREAMSOURCE_INDEXEDDATA (bit 30) with
+        // the instance count, or D3DSTREAMSOURCE_INSTANCEDATA (bit 31) with
+        // how many instances share one element.
+        uint32_t frequency = 1;
     };
     Stream stream[8];
     uint32_t index_buffer = 0;

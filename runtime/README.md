@@ -41,7 +41,7 @@ Guest address `a` is `g_mem + a`.
 Handles are small integers outside the arena's mapped regions and are never
 dereferenced: kernel objects from `0x00010004`, windows from `0x00020004`,
 GDI objects from `0x00028004`, registry keys from `0x00030004`, mmio files
-from `0x00040004`, pseudo modules from `0x60000000`.
+from `0x00040004`, pseudo modules from `0xf5000000`.
 
 `loader_init_context` sets the process-start CPU state: x87 control word
 `0x037f`, clear status word, all-empty tag word `0xffff`, `fpu_top` 0, and

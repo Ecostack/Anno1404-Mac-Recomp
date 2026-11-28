@@ -3,6 +3,8 @@
 // executable - and is copied, since the caller may free its buffer. The kit's
 // bundled Open Sans stands in for Windows' own interface faces.
 #include "gdi32_truetype.h"
+#include "../platform/os.h"
+#include <cstdio>
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -137,6 +139,66 @@ const TrueTypeFace *truetype_windows_substitute(const std::string &family, int32
     return face;
 }
 
+const TrueTypeFace *truetype_host_face(const std::string &family, int32_t weight, bool italic) {
+    // The core fonts by family, as their files are named on Windows' own
+    // font folder's macOS counterpart; Windows names Arial's files "arial*"
+    // and the case-insensitive file systems of both hosts accept either.
+    static const char *const core[] = {"Georgia",       "Times New Roman", "Arial",  "Arial Black",
+                                       "Courier New",   "Verdana",         "Tahoma", "Trebuchet MS",
+                                       "Comic Sans MS", "Impact"};
+    // RECOMP_HOST_FONTS=0 keeps to what the program and the kit supply, as
+    // the tests do: what a host has installed is not theirs to depend on.
+    if (const char *v = recomp_env("HOST_FONTS"); v && v[0] == '0')
+        return nullptr;
+    const std::string key = lower_ascii(family);
+    const char *name = nullptr;
+    for (const char *f : core)
+        if (lower_ascii(f) == key)
+            name = f;
+    if (!name)
+        return nullptr;
+    const bool bold = weight >= 600;
+    static std::map<std::string, std::unique_ptr<TrueTypeFace>> cache;
+    const std::string style = std::string(bold ? " Bold" : "") + (italic ? " Italic" : "");
+    const std::string cache_key = key + style;
+    auto it = cache.find(cache_key);
+    if (it != cache.end())
+        return it->second.get();
+    std::unique_ptr<TrueTypeFace> face;
+    // The exact style first, then the regular face rather than nothing.
+    for (const std::string &suffix : {style, std::string()}) {
+        for (int i = 0; !face && os_font_dir(i); ++i) {
+            const std::string path = std::string(os_font_dir(i)) + "/" + name + suffix + ".ttf";
+            FILE *f = fopen(path.c_str(), "rb");
+            if (!f)
+                continue;
+            auto bytes = std::make_shared<std::vector<uint8_t>>();
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long size = ftell(f);
+                if (size > 12 && size < (64 << 20) && fseek(f, 0, SEEK_SET) == 0) {
+                    bytes->resize(size_t(size));
+                    if (fread(bytes->data(), 1, bytes->size(), f) != bytes->size())
+                        bytes->clear();
+                }
+            }
+            fclose(f);
+            if (bytes->empty())
+                continue;
+            auto candidate = std::make_unique<TrueTypeFace>();
+            const int offset = stbtt_GetFontOffsetForIndex(bytes->data(), 0);
+            candidate->data = bytes;
+            if (offset >= 0 && size_t(offset) < bytes->size() &&
+                stbtt_InitFont(&candidate->info, bytes->data(), offset)) {
+                candidate->family = key;
+                face = std::move(candidate);
+            }
+        }
+        if (face)
+            break;
+    }
+    return (cache[cache_key] = std::move(face)).get();
+}
+
 double truetype_scale(const TrueTypeFace *face, int32_t lf_height) {
     if (lf_height < 0)
         return stbtt_ScaleForMappingEmToPixels(&face->info, -float(lf_height));
@@ -163,6 +225,26 @@ int32_t truetype_advance(const TrueTypeFace *face, double scale, uint32_t codepo
     int advance = 0, bearing = 0;
     stbtt_GetCodepointHMetrics(&face->info, int(codepoint), &advance, &bearing);
     return int32_t(std::lround(advance * scale));
+}
+
+TrueTypeOutline truetype_outline(const TrueTypeFace *face, uint32_t ch, bool glyph_index) {
+    TrueTypeOutline out;
+    const int glyph = glyph_index ? int(ch) : stbtt_FindGlyphIndex(&face->info, int(ch));
+    int advance = 0, bearing = 0;
+    stbtt_GetGlyphHMetrics(&face->info, glyph, &advance, &bearing);
+    out.advance = advance;
+    stbtt_GetGlyphBox(&face->info, glyph, &out.x0, &out.y0, &out.x1, &out.y1);
+    stbtt_vertex *v = nullptr;
+    const int n = stbtt_GetGlyphShape(&face->info, glyph, &v);
+    for (int i = 0; i < n; ++i) {
+        TrueTypeOutline::Kind kind = v[i].type == STBTT_vmove    ? TrueTypeOutline::Move
+                                     : v[i].type == STBTT_vline  ? TrueTypeOutline::Line
+                                     : v[i].type == STBTT_vcurve ? TrueTypeOutline::Quadratic
+                                                                 : TrueTypeOutline::Cubic;
+        out.vertices.push_back({kind, v[i].x, v[i].y, v[i].cx, v[i].cy, v[i].cx1, v[i].cy1});
+    }
+    stbtt_FreeShape(&face->info, v);
+    return out;
 }
 
 const TrueTypeGlyph &truetype_glyph(const TrueTypeFace *face, double scale, uint32_t codepoint) {

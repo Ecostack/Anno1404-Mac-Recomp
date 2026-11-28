@@ -21,6 +21,7 @@
 #include "game_config.h"
 #include "../../runtime/layout.h"
 #include "../../platform/os.h"
+#include "../../dx/host_d9.h"
 #include "../audio.h"
 #include "../audio_capture.h"
 #include "../boot.h"
@@ -94,11 +95,20 @@ enum {
 namespace {
 
 SDL_Window *g_window = nullptr;
+std::atomic<bool> g_activation_requested{false};
+uint64_t g_activation_until_ns = 0; // only read/written on the host main thread
+void request_window_activation(uint32_t) {
+    g_activation_requested.store(true);
+}
 void *g_surface = nullptr; // the native surface the presenter draws into
 std::unique_ptr<gpu::Device> g_gpu;
-bool g_close_requested = false; // the user asked to close
-bool g_guest_activated = false; // WM_ACTIVATEAPP(1) has been delivered
+bool g_close_requested = false;             // the user asked to close
+std::atomic<bool> g_guest_activated{false}; // a focus event has reached a guest window
 bool g_focused = false;
+bool background_run() {
+    const char *value = recomp_env("BACKGROUND_RUN");
+    return value && *value && strcmp(value, "0") != 0;
+}
 int g_mode_w = 640, g_mode_h = 480;
 bool g_mode_dirty = false;
 int g_window_mode = 0, g_wanted_window_mode = 0;
@@ -486,6 +496,7 @@ void apply_motion(int32_t x, int32_t y, double drawable_dx, double drawable_dy) 
     const double now = (double(os_monotonic_ns()) / 1e9);
     if (trace && now - last_trace >= 0.1) {
         last_trace = now;
+#if defined(RECOMP_HOOK_MOUSE_DEVICE_PTR)
         const auto guest =
             host_guest_pointer_resolve(g_mem, GUEST_SIZE, RECOMP_HOOK_MOUSE_DEVICE_PTR);
         fprintf(stderr,
@@ -493,6 +504,11 @@ void apply_motion(int32_t x, int32_t y, double drawable_dx, double drawable_dy) 
                 "%d,%d,%d,%d\n",
                 x, y, int(hit.kind), hit.gx, hit.gy, delivered, guest.x, guest.y, guest.left,
                 guest.top, guest.right, guest.bottom);
+#else
+        fprintf(stderr,
+                "[pointer-game] drawable %d,%d delivered %d; no guest cursor hook configured\n", x,
+                y, delivered);
+#endif
     }
     if (host_pointer_captured() && g_buttons && g_window && window_has_resize_edges()) {
         double px, py;
@@ -796,10 +812,15 @@ void apply_input(const PendingInput &e) {
 // loss. Runs under the baton, from the queue, in arrival order with the key
 // and button events around it - which is the point.
 void apply_focus(bool focused, uint32_t modifier_flags) {
-    if (!host_main_window())
-        return; // the guest has no window yet
-    post(WM_ACTIVATEAPP_, focused ? 1 : 0, 0);
-    post(WM_ACTIVATE_, focused ? 1 : 0, 0);
+    if (!host_main_window()) {
+        g_guest_activated = false; // retry after the guest creates its window
+        return;                    // the guest has no window yet
+    }
+    // Background execution keeps the guest's application active while the
+    // actual focus events still release input and pointer capture normally.
+    bool guest_active = focused || background_run();
+    post(WM_ACTIVATEAPP_, guest_active ? 1 : 0, 0);
+    post(WM_ACTIVATE_, guest_active ? 1 : 0, 0);
     post(focused ? WM_SETFOCUS_ : WM_KILLFOCUS_, 0, 0);
     if (focused)
         post(WM_PAINT_, 0, 0);
@@ -1245,11 +1266,151 @@ void handle_event(const SDL_Event &event) {
     }
 }
 
+// Timed diagnostic clicks for a windowed run that nobody is at: RECOMP_HOST_CLICKS
+// is "[WxH;]seconds:x,y;seconds:x,y" with x,y in guest image pixels and seconds
+// from the first service call. WxH names the guest image size; a Direct3D 9
+// device reports no host mode change, so the host mode alone can be stale. Each becomes a press and, a quarter
+// second later, a release at the matching window point, decoded by
+// handle_button exactly as a physical click inside the window would be. An
+// entry "seconds:key=Name" presses the key SDL names Name (Escape, Return)
+// through handle_key instead, and "seconds:r:x,y" clicks the right button.
+// RECOMP_HOST_CLICKS_FILE names a file polled twice a second: each line
+// appended to it ("x,y", "r:x,y" or "key=Name") runs at once, so a
+// diagnostic driver can click what the latest dumped frame shows; "probe"
+// probes the next frame as RECOMP_D3D9_PROBE_AT_S would.
+struct ScriptedClick {
+    double at;
+    int x, y;
+    int phase;                               // 0 pending, 1 pressed, 2 released
+    SDL_Scancode key = SDL_SCANCODE_UNKNOWN; // a key, not a click
+    int button = 0;                          // 0 left, 1 right
+};
+
+// Parses "seconds:entry;seconds:entry"; false at the first malformed entry.
+bool parse_scripted_clicks(const char *p, std::vector<ScriptedClick> &clicks) {
+    while (*p) {
+        double at = 0;
+        int x = 0, y = 0, n = 0;
+        char name[32] = {};
+        if (sscanf(p, "%lf:key=%31[^;\n]%n", &at, name, &n) == 2) {
+            const SDL_Scancode key = SDL_GetScancodeFromName(name);
+            if (key == SDL_SCANCODE_UNKNOWN) {
+                fprintf(stderr, "[host-click] unknown key \"%s\"\n", name);
+                return false;
+            }
+            clicks.push_back({at, 0, 0, 0, key});
+        } else if (sscanf(p, "%lf:r:%d,%d%n", &at, &x, &y, &n) == 3) {
+            clicks.push_back({at, x, y, 0, SDL_SCANCODE_UNKNOWN, 1});
+        } else if (sscanf(p, "%lf:%d,%d%n", &at, &x, &y, &n) == 3) {
+            clicks.push_back({at, x, y, 0});
+        } else {
+            fprintf(stderr, "[host-click] ignoring malformed click entry at %s\n", p);
+            return false;
+        }
+        p += n;
+        if (*p == ';')
+            ++p;
+    }
+    return true;
+}
+
+void scripted_clicks() {
+    static std::vector<ScriptedClick> clicks;
+    static bool parsed = false;
+    static uint64_t start_ns = 0;
+    static int image_w = 0, image_h = 0;
+    static const char *live_path = nullptr;
+    static long live_offset = 0;
+    static uint64_t live_polled_ns = 0;
+    if (!parsed) {
+        parsed = true;
+        start_ns = SDL_GetTicksNS();
+        live_path = recomp_env("HOST_CLICKS_FILE");
+        if (const char *spec = recomp_env("HOST_CLICKS")) {
+            const char *p = spec;
+            int used = 0;
+            if (sscanf(p, "%dx%d;%n", &image_w, &image_h, &used) == 2 && used > 0)
+                p += used;
+            else
+                image_w = image_h = 0;
+            parse_scripted_clicks(p, clicks);
+        }
+    }
+    if (live_path && *live_path && SDL_GetTicksNS() - live_polled_ns > 500000000u) {
+        live_polled_ns = SDL_GetTicksNS();
+        if (FILE *f = fopen(live_path, "r")) {
+            char line[128];
+            if (fseek(f, live_offset, SEEK_SET) == 0)
+                while (fgets(line, sizeof line, f)) {
+                    const size_t len = strlen(line);
+                    if (!len || line[len - 1] != '\n')
+                        break; // a line still being written
+                    live_offset += long(len);
+                    line[len - 1] = 0;
+                    if (!line[0])
+                        continue;
+                    if (!strcmp(line, "probe")) {
+                        host_d9_probe_next_frame("live");
+                        continue;
+                    }
+                    const double now = double(SDL_GetTicksNS() - start_ns) / 1e9;
+                    char entry[160];
+                    snprintf(entry, sizeof entry, "%.3f:%s", now, line);
+                    parse_scripted_clicks(entry, clicks);
+                }
+            fclose(f);
+        }
+    }
+    const int gw = image_w > 0 ? image_w : g_mode_w, gh = image_h > 0 ? image_h : g_mode_h;
+    if (clicks.empty() || gw <= 0 || gh <= 0)
+        return;
+    const double now = double(SDL_GetTicksNS() - start_ns) / 1e9;
+    const PointRect r = game_rect_points();
+    for (ScriptedClick &c : clicks) {
+        const bool press = c.phase == 0 && now >= c.at;
+        const bool release = c.phase == 1 && now >= c.at + 0.25;
+        if (!press && !release)
+            continue;
+        if (c.key != SDL_SCANCODE_UNKNOWN) {
+            SDL_KeyboardEvent key{};
+            key.scancode = c.key;
+            fprintf(stderr, "[host-click] %.1fs key %s %s\n", now, SDL_GetScancodeName(c.key),
+                    press ? "down" : "up");
+            handle_key(key, press);
+            c.phase = press ? 1 : 2;
+            continue;
+        }
+        SDL_MouseButtonEvent event{};
+        event.x = float(r.x + (c.x + 0.5) * r.w / gw);
+        event.y = float(r.y + (c.y + 0.5) * r.h / gh);
+        fprintf(stderr, "[host-click] %.1fs %s guest %d,%d (image %dx%d) at window %.1f,%.1f\n",
+                now, press ? "press" : "release", c.x, c.y, gw, gh, event.x, event.y);
+        event.button = c.button ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+        handle_button(event, c.button, press);
+        c.phase = press ? 1 : 2;
+    }
+}
+
 // Drains the event queue, waiting up to `seconds` for the first one. Zero
 // means take what is already there and return; a real wait is a genuine sleep
 // inside SDL, which is what stops the host spinning while the guest waits.
 // Returns true when something changed the input state.
 int service(double seconds) {
+    scripted_clicks();
+    // RECOMP_D3D9_PROBE_AT_S=<seconds>: once, log every draw of one frame and
+    // dump the colour render targets (to RECOMP_HOST_DUMP_DIR).
+    {
+        static const double probe_at = [] {
+            const char *v = recomp_env("D3D9_PROBE_AT_S");
+            return v ? atof(v) : -1.0;
+        }();
+        static bool probed = false;
+        static const uint64_t start = SDL_GetTicks();
+        if (!probed && probe_at >= 0 && (SDL_GetTicks() - start) / 1000.0 >= probe_at) {
+            probed = true;
+            host_d9_probe_next_frame("t");
+        }
+    }
     uint32_t before = host_input_notify_count();
     size_t queued_before = 0;
     {
@@ -1371,7 +1532,12 @@ void after_events() {
     // A shell-launched process does not always come forward on its own, and a
     // window that never gained focus receives no key events at all. Ask again,
     // briefly, rather than once at startup and never afterwards.
-    if (g_window && !window_focused() && boot_elapsed() < 3.0)
+    if (g_activation_requested.exchange(false)) {
+        g_activation_until_ns = SDL_GetTicksNS() + 3000000000ull;
+        fprintf(stderr, "[host] guest foreground request: activating host window\n");
+    }
+    if (g_window && !window_focused() && !background_run() &&
+        (boot_elapsed() < 3.0 || SDL_GetTicksNS() < g_activation_until_ns))
         SDL_RaiseWindow(g_window);
     note_focus(window_focused());
 
@@ -1514,6 +1680,16 @@ void pump() {
 // The runtime's idle wait, called on the run thread when the guest is about to
 // block. Returns 1 when input arrived, so the caller can re-check its own
 // condition at once.
+// Any event ends SDL's wait; this one carries nothing and is ignored.
+void idle_wake() {
+    static const Uint32 type = SDL_RegisterEvents(1);
+    if (type == 0)
+        return;
+    SDL_Event e{};
+    e.type = type;
+    SDL_PushEvent(&e);
+}
+
 int idle_wait(double seconds) {
     if (!on_host_thread())
         return 0;
@@ -1827,11 +2003,16 @@ int main(int argc, char **argv) {
 #endif
         return 2;
     }
+    profile_seed();
     if (game.source == GamePathSource::Checkout &&
         os_chdir(host_layout().checkout_root.c_str()) != 0)
         fprintf(stderr, "[host] could not enter %s\n", host_layout().checkout_root.c_str());
 
     platform_ui_init_hints();
+    // A Mac with one button or a trackpad right-clicks with Ctrl+click; a
+    // Windows game expects WM_RBUTTONDOWN, not a left click with Ctrl held
+    // (Anno 1404 commands ships and units with the right button).
+    SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         fprintf(stderr, RECOMP_APP_NAME ": SDL_Init failed: %s\n", SDL_GetError());
         return 3;
@@ -1969,12 +2150,15 @@ int main(int argc, char **argv) {
     // This host has a real window with real focus, so activation is
     // delivered from the events that carry it rather than synthesised.
     options.activate = false;
+    if (!background_run())
+        host_set_window_activation_callback(request_window_activation);
     options.tick = pump;
     // The scheduler drains the queue itself when nothing is runnable, so
     // a guest blocked on an event an input message signals is not waiting
     // for a pump that only its own clock read would trigger.
     sched_set_input_queue(input_pending, drain_input);
     options.idle_wait = idle_wait;
+    options.idle_wake = idle_wake;
     options.report = report;
     // No run deadline: the run ends when the user closes the window. The
     // watchdog still backs the close, so a guest that ignores WM_CLOSE

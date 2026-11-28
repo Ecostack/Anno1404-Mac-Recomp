@@ -27,6 +27,12 @@ class SidecarIconTests(unittest.TestCase):
             with Image.open(paths[0]) as image:
                 self.assertEqual(image.getpixel((0, 0)), (20, 40, 60))
 
+    def test_mac_tile_keeps_the_margin_transparent(self):
+        tile = extract_icon.mac_tile(extract_icon.Image.new("RGBA", (64, 64), (255, 0, 0, 255)), 128)
+        self.assertEqual(tile.size, (128, 128))
+        self.assertEqual(tile.getpixel((0, 0))[3], 0)
+        self.assertEqual(tile.getpixel((64, 64)), (255, 0, 0, 255))
+
     def test_corrupt_executable_is_not_hidden_by_sidecar_fallback(self):
         with patch.object(extract_icon, "ico_bytes", side_effect=ValueError("corrupt")):
             with self.assertRaisesRegex(ValueError, "corrupt"):

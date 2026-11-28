@@ -19,3 +19,6 @@ GamePath game_path_resolve(const char *flag, const char *data_root = nullptr);
 bool game_path_is_supported(const std::string &path, std::string *digest_out);
 // Writes <profile_dir>/game-path.txt (creating profile_dir); false on failure.
 bool game_path_save(const std::string &path);
+// Writes each [profile.seed] entry of game.toml that the profile does not have
+// yet. A path ending in / is a directory.
+void profile_seed();

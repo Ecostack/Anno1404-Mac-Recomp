@@ -2766,6 +2766,7 @@ static void test_v4_unlock_takes_a_rect() {
 // create_mouse_surface (004fccb0) puts its two 32x32 pointer surfaces there,
 // and the cursor draw at 004fd370 is the only code that uses them.
 static void test_cursor_surface_learned() {
+#ifdef RECOMP_HOOK_CURSOR_SURFACE_PTRS
     rec_reset();
     const uint32_t ptrs[] = RECOMP_HOOK_CURSOR_SURFACE_PTRS; // the game's cursor globals
     const uint32_t kPtrA = ptrs[0], kPtrB = ptrs[1];
@@ -2836,6 +2837,9 @@ static void test_cursor_surface_learned() {
     call_method(dd, DD_SetDisplayMode, {640, 480, 8});
     wr32(kPtrA, 0);
     wr32(kPtrB, 0);
+#else
+    printf("  skipped: this profile does not configure cursor globals\n");
+#endif
 }
 
 // A Lock hands the guest a raw pointer and the shim sees none of the stores,
@@ -6562,6 +6566,70 @@ static void test_dinput() {
 
 // Miles Sound System: every import has the arity its decorated name states,
 // so a call through it leaves ESP where the caller expects.
+static uint32_t miles_callback_position, miles_callback_closed;
+static void miles_test_open(X86 *c) {
+    wr32(arg(c, 1), 42);
+    set_eax(c, 1);
+}
+static void miles_test_close(X86 *c) {
+    CHECK_EQ(arg(c, 0), 42u);
+    ++miles_callback_closed;
+    set_eax(c, 0);
+}
+static void miles_test_seek(X86 *c) {
+    CHECK_EQ(arg(c, 0), 42u);
+    miles_callback_position = arg(c, 2) == 2 ? 4 : arg(c, 1);
+    set_eax(c, miles_callback_position);
+}
+static void miles_test_read(X86 *c) {
+    CHECK_EQ(arg(c, 0), 42u);
+    uint32_t n = std::min(arg(c, 2), 4 - miles_callback_position);
+    memcpy(g_mem + arg(c, 1), "test" + miles_callback_position, n);
+    miles_callback_position += n;
+    set_eax(c, n);
+}
+static uint32_t miles_stream_position;
+static void miles_stream_test_open(X86 *c) {
+    miles_stream_position = 0;
+    wr32(arg(c, 1), 7);
+    set_eax(c, 1);
+}
+static void miles_stream_test_close(X86 *c) {
+    set_eax(c, 0);
+}
+static void miles_stream_test_seek(X86 *c);
+static void miles_stream_test_read(X86 *c);
+static void test_miles_startup() {
+    cpu_reset();
+    gm_put_str(sc(0x100), "bin\\miles", 64);
+    uint32_t t = tramp("mss32.dll", "_AIL_set_redist_directory@4");
+    CHECK(t && imports_argc(t) == 1);
+    uint32_t result = call_shim(t, {sc(0x100)});
+    CHECK(result && gm_str(result) == "bin\\miles/");
+    gm_put_str(sc(0x100), "C:", 64);
+    CHECK_EQ(call_shim(t, {sc(0x100)}), result);
+    CHECK(gm_str(result) == "C:");
+    gm_put_str(sc(0x100), ".", 64);
+    CHECK_EQ(call_shim(t, {sc(0x100)}), result);
+    CHECK(gm_str(result).empty());
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_open_digital_driver@16"), {0, 16, 2, 0}), 0u);
+    uint32_t error = call_shim(tramp("mss32.dll", "_AIL_last_error@0"), {});
+    CHECK(error && !gm_str(error).empty());
+    uint32_t callbacks[] = {imports_alloc_trampoline("test", "miles_open", miles_test_open, 2),
+                            imports_alloc_trampoline("test", "miles_close", miles_test_close, 1),
+                            imports_alloc_trampoline("test", "miles_seek", miles_test_seek, 3),
+                            imports_alloc_trampoline("test", "miles_read", miles_test_read, 3)};
+    call_shim(tramp("mss32.dll", "_AIL_set_file_callbacks@16"),
+              {callbacks[0], callbacks[1], callbacks[2], callbacks[3]});
+    miles_callback_closed = 0;
+    uint32_t image = call_shim(tramp("mss32.dll", "_AIL_file_read@8"), {sc(0x100), 0});
+    CHECK(image && memcmp(g_mem + image, "test", 4) == 0);
+    CHECK_EQ(miles_callback_closed, 1u);
+    if (image)
+        heap_free(image);
+    call_shim(tramp("mss32.dll", "_AIL_set_file_callbacks@16"), {0, 0, 0, 0});
+}
+
 static void test_mss32_arities() {
     cpu_reset();
     struct {
@@ -7056,9 +7124,9 @@ static void test_mss32_sample() {
     CHECK_EQ(reused, channel);
     dx_free_audio_channel(reused);
     std::set<uint32_t> handles;
-    for (unsigned i = 0; i < 64; ++i) {
+    for (unsigned i = 0; i < 256; ++i) {
         uint32_t slot = call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {1});
-        CHECK(slot >= 1 && slot <= 64);
+        CHECK(slot >= 1 && slot <= 256);
         CHECK(handles.insert(slot).second);
     }
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {1}), 0u);
@@ -7102,6 +7170,181 @@ static void test_mss32_sample() {
     CHECK_EQ(os_rmdir(dir), 0);
     g_sample_playing.clear();
     g_sample_tracking = false;
+}
+
+static void miles_stream_test_seek(X86 *c) {
+    miles_stream_position = arg(c, 2) == 2 ? sizeof kToneMp3 : arg(c, 1);
+    set_eax(c, miles_stream_position);
+}
+static void miles_stream_test_read(X86 *c) {
+    uint32_t n = std::min<uint32_t>(arg(c, 2), sizeof kToneMp3 - miles_stream_position);
+    memcpy(g_mem + arg(c, 1), kToneMp3 + miles_stream_position, n);
+    miles_stream_position += n;
+    set_eax(c, n);
+}
+
+// A Miles 7 driver starts samples on the frame seam, so the calls after
+// AIL_start_sample reach the first buffer, and mixes positional voices to stereo.
+static void test_miles7_positional_sample() {
+    cpu_reset();
+    auto ail = [](const char *name, std::initializer_list<uint32_t> args) {
+        return call_shim(tramp("mss32.dll", name), args);
+    };
+    auto bits = [](float f) {
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        return u;
+    };
+    uint32_t driver = ail("_AIL_open_digital_driver@16", {44100, 16, 16, 0});
+    CHECK(driver != 0);
+    uint32_t sample = ail("_AIL_allocate_sample_handle@4", {driver});
+    CHECK(sample != 0);
+    const uint32_t wave = sc(0x2000);
+    static const uint8_t kWave[] = {'R',  'I',  'F', 'F', 40,   0,    0, 0, 'W', 'A', 'V', 'E',
+                                    'f',  'm',  't', ' ', 16,   0,    0, 0, 1,   0,   1,   0,
+                                    0x22, 0x56, 0,   0,   0x44, 0xac, 0, 0, 2,   0,   16,  0,
+                                    'd',  'a',  't', 'a', 4,    0,    0, 0, 1,   0,   2,   0};
+    memcpy(g_mem + wave, kWave, sizeof kWave);
+    gm_put_str(sc(0x100), ".wav", 16);
+    CHECK_EQ(ail("_AIL_set_named_sample_file@20", {sample, sc(0x100), wave, sizeof kWave, 0}), 1u);
+    g_plays.clear();
+    g_sample_tracking = true;
+    ail("_AIL_set_listener_3D_position@16", {driver, 0, 0, 0});
+    ail("_AIL_set_listener_3D_orientation@28", {driver, 0, 0, bits(1), 0, bits(1), 0});
+    ail("_AIL_start_sample@4", {sample});
+    ail("_AIL_set_sample_loop_count@8", {sample, 0});
+    ail("_AIL_set_sample_3D_position@16", {sample, bits(40), 0, 0});
+    ail("_AIL_set_sample_3D_distances@16", {sample, bits(100), bits(10), 1});
+    CHECK_EQ(g_plays.size(), 0u);
+    CHECK_EQ(ail("_AIL_sample_status@4", {sample}), 4u); // and that started it
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].loop, 1);
+        CHECK_EQ(g_plays[0].volume, -1204); // 10/40 of full level
+        CHECK_EQ(g_plays[0].pan, 1500);     // hard to the right of +Z, up +Y
+    }
+    int32_t channel = g_plays.empty() ? 0 : g_plays[0].channel;
+    // Past the maximum distance a voice is silent; a named file resets it to 2D.
+    ail("_AIL_set_sample_3D_position@16", {sample, bits(-200), 0, 0});
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(g_audio_volumes[channel], -10000);
+    ail("_AIL_end_sample@4", {sample});
+    CHECK_EQ(ail("_AIL_set_named_sample_file@20", {sample, sc(0x100), wave, sizeof kWave, 0}), 1u);
+    g_plays.clear();
+    ail("_AIL_start_sample@4", {sample});
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].volume, 0);
+        CHECK_EQ(g_plays[0].pan, 0);
+    }
+    ail("_AIL_release_sample_handle@4", {sample});
+    ail("_AIL_close_digital_driver@4", {driver});
+    g_sample_playing.clear();
+    g_sample_tracking = false;
+}
+
+// A stream's level and position arrive by its sample handle, and its bytes
+// through the game's file callbacks when it set them.
+// One stereo IMA block: predictors and indices, then a group per channel.
+// Nibbles of zero move each channel up by an eighth of the current step.
+static void test_riff_ima_adpcm() {
+    static const uint8_t kWave[] = {
+        'R', 'I', 'F', 'F', 56,   0,    0, 0, 'W',  'A',  'V', 'E', 'f',  'm', 't', ' ',
+        20,  0,   0,   0,   0x11, 0,    2, 0, 0x22, 0x56, 0,   0,   0,    0,   0,   0,
+        16,  0,   4,   0,   2,    0,    9, 0, 'd',  'a',  't', 'a', 16,   0,   0,   0,
+        100, 0,   0,   0,   0x38, 0xff, 0, 0, 0,    0,    0,   0,   0x08, 0,   0,   0};
+    RiffDecoded wave;
+    CHECK(riff_decode_wave(kWave, sizeof kWave, &wave));
+    CHECK_EQ(wave.rate, 22050u);
+    CHECK_EQ(wave.channels, 2u);
+    CHECK_EQ(wave.pcm.size(), 18u);
+    if (wave.pcm.size() == 18) {
+        CHECK_EQ(wave.pcm[0], 100);
+        CHECK_EQ(wave.pcm[1], -200);
+        CHECK_EQ(wave.pcm[2], 100); // 7 >> 3 is 0
+        CHECK_EQ(wave.pcm[3], -200);
+        CHECK_EQ(wave.pcm[4], 100);
+    }
+    // Other compressed tags stay refused.
+    uint8_t ms[sizeof kWave];
+    memcpy(ms, kWave, sizeof ms);
+    ms[20] = 2;
+    CHECK(!riff_decode_wave(ms, sizeof ms, &wave));
+    CHECK(!riff_decode_wave(kWave, 16, &wave));
+}
+
+// A long MP3 sample starts at once and decodes as it plays: nothing is expanded
+// up front, and it ends when the host has played what it was given.
+static void test_miles7_long_mp3_sample() {
+    cpu_reset();
+    auto ail = [](const char *name, std::initializer_list<uint32_t> args) {
+        return call_shim(tramp("mss32.dll", name), args);
+    };
+    uint32_t bytes = 0, mp3 = heap_alloc(512 * 1024);
+    while (bytes + sizeof kToneMp3 <= 512 * 1024) {
+        memcpy(g_mem + mp3 + bytes, kToneMp3, sizeof kToneMp3);
+        bytes += sizeof kToneMp3;
+    }
+    uint32_t driver = ail("_AIL_open_digital_driver@16", {44100, 16, 16, 0});
+    uint32_t sample = ail("_AIL_allocate_sample_handle@4", {driver});
+    gm_put_str(sc(0x100), "music.mp3", 16);
+    CHECK_EQ(ail("_AIL_set_named_sample_file@20", {sample, sc(0x100), mp3, bytes, 0}), 1u);
+    g_plays.clear();
+    g_queues.clear();
+    g_queue_enabled = true;
+    g_queued_bytes = 0;
+    g_ch_streaming = false;
+    g_ch_loop.clear(); // the positional test leaves this channel looping
+    g_stream_played = 0;
+    ail("_AIL_start_sample@4", {sample});
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(g_plays.size(), 1u);
+    CHECK(g_ch_streaming);
+    if (!g_plays.empty()) {
+        CHECK(g_plays[0].bytes < 64 * 1024); // one frame's worth, not the track
+    }
+    mss32_frame_pump(&g_cpu);
+    CHECK(g_queues.size() > 0); // the rest arrives in pieces
+    CHECK_EQ(ail("_AIL_sample_status@4", {sample}), 4u);
+    ail("_AIL_set_sample_volume_pan@12", {sample, 0x3f800000u, 0x3f000000u});
+    CHECK_EQ(ail("_AIL_sample_status@4", {sample}), 4u);
+    ail("_AIL_end_sample@4", {sample});
+    CHECK_EQ(ail("_AIL_sample_status@4", {sample}), 2u);
+    ail("_AIL_release_sample_handle@4", {sample});
+    ail("_AIL_close_digital_driver@4", {driver});
+    heap_free(mp3);
+    g_queue_enabled = false;
+}
+
+static void test_miles7_stream_handle() {
+    cpu_reset();
+    auto ail = [](const char *name, std::initializer_list<uint32_t> args) {
+        return call_shim(tramp("mss32.dll", name), args);
+    };
+    uint32_t callbacks[] = {
+        imports_alloc_trampoline("test", "miles_stream_open", miles_stream_test_open, 2),
+        imports_alloc_trampoline("test", "miles_stream_close", miles_stream_test_close, 1),
+        imports_alloc_trampoline("test", "miles_stream_seek", miles_stream_test_seek, 3),
+        imports_alloc_trampoline("test", "miles_stream_read", miles_stream_test_read, 3)};
+    ail("_AIL_set_file_callbacks@16", {callbacks[0], callbacks[1], callbacks[2], callbacks[3]});
+    uint32_t driver = ail("_AIL_open_digital_driver@16", {44100, 16, 16, 0});
+    gm_put_str(sc(0x100), "archive/member.mp3", 64);
+    uint32_t stream = ail("_AIL_open_stream@12", {driver, sc(0x100), 0});
+    ail("_AIL_set_file_callbacks@16", {0, 0, 0, 0});
+    CHECK(stream != 0);
+    uint32_t handle = ail("_AIL_stream_sample_handle@4", {stream});
+    CHECK(handle != 0);
+    CHECK_EQ(ail("_AIL_stream_sample_handle@4", {0}), 0u);
+    ail("_AIL_set_sample_volume_pan@12", {handle, 0x3f000000u, 0x3f000000u});
+    CHECK_EQ(ail("_AIL_stream_volume@4", {stream}), 64u);
+    ail("_AIL_sample_volume_pan@12", {handle, sc(0x10), sc(0x14)});
+    float level;
+    memcpy(&level, g_mem + sc(0x10), 4);
+    CHECK(std::fabs(level - 64.0f / 127.0f) < 1e-6f);
+    ail("_AIL_close_stream@4", {stream});
+    ail("_AIL_close_digital_driver@4", {driver});
 }
 
 // The same synthetic MP3 and guest-root mapping as DirectShow, with mixed
@@ -7161,9 +7404,12 @@ static void test_mss32_stream() {
     call_shim(tramp("mss32.dll", "_AIL_set_stream_volume@8"), {s, 64});
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_stream_volume@4"), {s}), 64u);
     call_shim(tramp("mss32.dll", "_AIL_set_stream_loop_count@8"), {s, 2});
+    if (!g_plays.empty())
+        g_audio_rates[g_plays.back().channel] = 11025; // left by the channel's last sound
     call_shim(tramp("mss32.dll", "_AIL_start_stream@4"), {s});
     mss32_frame_pump(&g_cpu);
     if (!g_plays.empty()) {
+        CHECK_EQ(g_audio_rates[g_plays.back().channel], 0u);
         CHECK_EQ(g_plays.back().volume, -595);
         CHECK_EQ(g_plays.back().bytes + g_queued_bytes, 2u * 27648u);
         CHECK(g_plays.front().pcm == g_plays.back().pcm); // restart rewinds
@@ -7249,7 +7495,8 @@ static void test_bink_entry_points_resolve() {
     const char *const names[] = {
         "_BinkPause@8",          "_BinkDDSurfaceType@4",   "_BinkDoFrame@4", "_BinkCopyToBuffer@28",
         "_BinkGetRects@8",       "_BinkNextFrame@4",       "_BinkWait@4",    "_BinkClose@4",
-        "_BinkSetSoundSystem@8", "_BinkOpenDirectSound@4", "_BinkOpen@8",
+        "_BinkSetSoundSystem@8", "_BinkOpenDirectSound@4", "_BinkOpen@8",    "_BinkSetVolume@12",
+        "_BinkShouldSkip@4",
     };
     for (const char *name : names) {
         gm_put_str(sc(0x100), name, 0x100);
@@ -7401,6 +7648,8 @@ static void test_bink_audio_without_service() {
         g_queued_bytes = 0;
         g_test_audio_pos = 0;
         g_ch_streaming = false;
+        uint32_t volume = tramp("binkw32.dll", "_BinkSetVolume@12");
+        call_shim(volume, {rec, 0, 16384});
         const uint32_t calls[] = {
             tramp("binkw32.dll", "_BinkDoFrame@4"),
             tramp("binkw32.dll", "_BinkNextFrame@4"),
@@ -7417,15 +7666,40 @@ static void test_bink_audio_without_service() {
                 call_shim(entry, {rec});
                 CHECK_EQ(g_plays.size(), 1u);
                 CHECK(g_ch_streaming);
-                if (!g_plays.empty())
+                if (!g_plays.empty()) {
                     CHECK(host_audio_queued_bytes(g_plays[0].channel) > 0);
+                    CHECK_EQ(g_plays[0].volume, -602);
+                }
                 if (consumed)
                     CHECK(g_queued_accepted > accepted);
             }
         }
         CHECK_EQ(rd32(rec + 0x14), 4u);
+        if (!g_plays.empty()) {
+            call_shim(volume, {rec, 0, 32768});
+            CHECK_EQ(g_audio_volumes[g_plays[0].channel], 0);
+            call_shim(volume, {rec, 0, 0});
+            CHECK_EQ(g_audio_volumes[g_plays[0].channel], -10000);
+        }
         g_queue_enabled = false;
     });
+}
+
+static void test_bink_should_skip() {
+    host_set_time_source_pinned(100, 1000);
+    with_bink_container([](uint32_t rec, uint32_t) {
+        uint32_t skip = tramp("binkw32.dll", "_BinkShouldSkip@4");
+        uint32_t pause = tramp("binkw32.dll", "_BinkPause@8");
+        CHECK_EQ(call_shim(skip, {rec}), 0u);
+        host_pinned_clock_advance();
+        CHECK_EQ(call_shim(skip, {rec}), 1u);
+        call_shim(pause, {rec, 1});
+        host_pinned_clock_advance();
+        CHECK_EQ(call_shim(skip, {rec}), 0u);
+        call_shim(pause, {rec, 0});
+        CHECK_EQ(call_shim(skip, {rec}), 1u);
+    });
+    host_clear_time_source();
 }
 
 static void test_bink_shutdown_with_open_player() {
@@ -12379,6 +12653,36 @@ static void test_legacy_audio() {
     CHECK(!g_plays.empty());
     if (!g_plays.empty())
         CHECK_EQ(g_plays.back().volume, -595);
+    // Miles 7 levels are F32: the getter's result is an x87 value in ST(0)
+    // and the setter takes the float's bits as its argument.
+    unsigned top = g_cpu.fpu_top;
+    ail("_AIL_digital_master_volume_level@4", {driver});
+    CHECK_EQ(g_cpu.fpu_top, (top - 1u) & 7u);
+    CHECK(std::fabs(fpop(&g_cpu) - 64.0 / 127.0) < 1e-6);
+    float quarter = 0.25f;
+    uint32_t quarter_bits;
+    memcpy(&quarter_bits, &quarter, 4);
+    ail("_AIL_set_digital_master_volume_level@8", {driver, quarter_bits});
+    ail("_AIL_digital_master_volume_level@4", {driver});
+    CHECK(std::fabs(fpop(&g_cpu) - 32.0 / 127.0) < 1e-6);
+    ail("_AIL_set_sample_volume_pan@12", {sample, quarter_bits, quarter_bits});
+    ail("_AIL_sample_volume_pan@12", {sample, sc(0x10), sc(0x14)});
+    float volume_level, pan_level;
+    memcpy(&volume_level, g_mem + sc(0x10), 4);
+    memcpy(&pan_level, g_mem + sc(0x14), 4);
+    CHECK(std::fabs(volume_level - 32.0f / 127.0f) < 1e-6f);
+    CHECK(std::fabs(pan_level - 32.0f / 127.0f) < 1e-6f);
+    ail("_AIL_set_sample_volume_pan@12", {sample, 0x3f800000u, 0x3f000000u});
+    ail("_AIL_set_digital_master_volume@8", {driver, 64});
+    CHECK_EQ(ail("_AIL_sample_playback_rate@4", {sample}), 22050u);
+    uint32_t speakers =
+        ail("_AIL_speaker_configuration@20", {driver, sc(0x18), sc(0x1c), sc(0x20), sc(0x24)});
+    CHECK(speakers != 0);
+    CHECK_EQ(rd32(sc(0x18)), 2u);
+    CHECK_EQ(rd32(sc(0x1c)), 2u);
+    CHECK_EQ(rd32(sc(0x24)), 2u);          // MSS_MC_STEREO
+    CHECK_EQ(rd32(speakers), 0xbf800000u); // left, then right
+    CHECK_EQ(rd32(speakers + 12), 0x3f800000u);
     uint32_t mp3 = heap_alloc(sizeof kToneMp3);
     memcpy(g_mem + mp3, kToneMp3, sizeof kToneMp3);
     gm_put_str(sc(0x300), "mp3", 8);
@@ -12387,6 +12691,21 @@ static void test_legacy_audio() {
     ail("_AIL_start_sample@4", {sample});
     CHECK_EQ(g_plays.back().bits, 16);
     CHECK(g_plays.back().bytes > 1000);
+    // A pitch change lasts as long as its sound: starting that sound again
+    // keeps it, and the next file on the channel plays at its own rate.
+    int32_t pitched = g_plays.back().channel;
+    uint32_t mp3_rate = (uint32_t)g_plays.back().rate;
+    ail("_AIL_set_sample_playback_rate@8", {sample, mp3_rate / 2});
+    CHECK_EQ(g_audio_rates[pitched], mp3_rate / 2);
+    ail("_AIL_start_sample@4", {sample});
+    CHECK_EQ((uint32_t)g_plays.back().rate, mp3_rate / 2);
+    CHECK_EQ(g_audio_rates[pitched], 0u);
+    ail("_AIL_set_sample_playback_rate@8", {sample, mp3_rate / 2});
+    CHECK_EQ(ail("_AIL_set_named_sample_file@20", {sample, sc(0x300), mp3, sizeof kToneMp3, 0}),
+             1u);
+    ail("_AIL_start_sample@4", {sample});
+    CHECK_EQ((uint32_t)g_plays.back().rate, mp3_rate);
+    CHECK_EQ(g_audio_rates[pitched], 0u);
     ail("_AIL_waveOutClose@4", {driver});
     CHECK_EQ(ail("_AIL_sample_status@4", {sample}), 1u);
     heap_free(mp3);
@@ -12727,6 +13046,11 @@ int main() {
         return 1;
     }
 
+    if (getenv("RECOMP_TEST_MILES_STARTUP")) {
+        test_miles_startup();
+        printf("Miles startup: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
     if (const char *path = getenv("RECOMP_TEST_AVI")) {
         test_avi_asset(path);
         return g_failures ? 1 : 0;
@@ -12834,6 +13158,10 @@ int main() {
         {"Legacy audio", test_legacy_audio},
         {"AVI reader", test_avi_reader},
         {"Miles streams", test_mss32_stream},
+        {"Miles 7 positional samples", test_miles7_positional_sample},
+        {"Miles 7 stream handles", test_miles7_stream_handle},
+        {"Miles 7 long MP3 samples", test_miles7_long_mp3_sample},
+        {"IMA ADPCM WAVE decoding", test_riff_ima_adpcm},
         {"Bink/Smacker stubs", test_bink_smack_stubs},
         {"Bink entry points resolve", test_bink_entry_points_resolve},
         {"video frame conversion", test_video_frame_convert},
@@ -12842,6 +13170,7 @@ int main() {
         {"Bink handle flag errors", test_bink_handle_flag_errors},
         {"Bink rects and pause", test_bink_rects_and_pause},
         {"Bink audio without service", test_bink_audio_without_service},
+        {"Bink frame skip timing", test_bink_should_skip},
         {"Bink shutdown with open player", test_bink_shutdown_with_open_player},
         {"weanetr", test_weanetr},
         {"reference counts", test_refcounts},

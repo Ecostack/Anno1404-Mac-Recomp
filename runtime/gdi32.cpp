@@ -700,6 +700,10 @@ void g_GetTextMetricsA(X86 *c) {
         set_eax(c, 0);
         return;
     }
+    if (gdi::text_metrics_a(arg(c, 0), tm)) {
+        set_eax(c, 1);
+        return;
+    }
     memset(g_mem + tm, 0, 56);
     wr32(tm + 0, TEXT_HEIGHT);              // tmHeight
     wr32(tm + 4, 13);                       // tmAscent
@@ -1480,6 +1484,23 @@ void brush_indirect(X86 *c) {
 void pen_indirect(X86 *c) {
     indirect_object(c, true);
 }
+void create_pen(X86 *c) {
+    Object o;
+    o.kind = Object::Pen;
+    o.style = arg(c, 0);
+    o.width = int32_t(arg(c, 1));
+    o.color = arg(c, 2);
+    set_eax(c, make_object(o));
+}
+// SetBitmapDimensionEx is not offered, so every bitmap's is the default 0x0.
+void bitmap_dimension(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 8)) {
+        wr32(out, 0);
+        wr32(out + 4, 0);
+    }
+    set_eax(c, arg(c, 0) ? 1 : 0);
+}
 void stock_object(X86 *c) {
     uint32_t i = arg(c, 0);
     set_eax(c, i <= 19 ? 0x4f100 + i : 0);
@@ -1642,6 +1663,8 @@ void gdi_model_register() {
     static const ImportShim shims[] = {G("CreateSolidBrush", 1, solid_brush),
                                        G("CreateBrushIndirect", 1, brush_indirect),
                                        G("CreatePenIndirect", 1, pen_indirect),
+                                       G("CreatePen", 3, create_pen),
+                                       G("GetBitmapDimensionEx", 2, bitmap_dimension),
                                        G("GetStockObject", 1, stock_object),
                                        G("GetPixel", 3, get_pixel),
                                        G("SetPixel", 4, set_pixel),

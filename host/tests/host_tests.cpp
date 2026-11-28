@@ -1117,6 +1117,7 @@ static void test_message_translation() {
 // audio.mm
 // ===========================================================================
 static void test_game_path() {
+    profile_seed(); // the test game seeds nothing: it must simply return
     char dir[512];
     snprintf(dir, sizeof dir, "%s/pop-gamepath-XXXXXX", os_temp_dir());
     CHECK(os_mkdtemp(dir) == 0);
@@ -1469,6 +1470,19 @@ static void test_audio_completion_during_stop() {
     CHECK_EQ(host_audio_is_playing(3), 0);
     // And a finished one-shot reports its cursor at the end of the buffer.
     CHECK_EQ(host_audio_position(3), (uint32_t)pcm.size());
+
+    // Setting what a voice already has must leave it playing, and a new pan
+    // reaches the live voice without scheduling it again.
+    host_audio_play(&play);
+    int schedules = g_fake_schedules;
+    host_audio_set_pan(3, 0);
+    CHECK_EQ(host_audio_is_playing(3), 1);
+    host_audio_set_pan(3, 500);
+    CHECK_EQ(host_audio_is_playing(3), 1);
+    host_audio_set_frequency(3, 0);
+    CHECK_EQ(host_audio_is_playing(3), 1);
+    CHECK_EQ(g_fake_schedules, schedules);
+    host_audio_stop(3);
 
     // A stop while a completion is owed is the same re-entry from the other
     // direction.
@@ -5510,6 +5524,18 @@ static void test_continuous_metric_needs_40s_and_reports_min_bucket() {
 }
 // A renderer restart can select a larger output without shrinking its UI or
 // changing input coordinates. Requests affect the next writer, never a lease.
+// A window moved to a display with another refresh rate must not lose a frame
+// to the old rate's slot numbers: 13 days of uptime here would be a 13-day wait.
+static void test_vsync_delay_survives_a_refresh_change() {
+    const double now = 13 * 86400.0;
+    double slot = -1e18, period = 0;
+    CHECK(host_present_vsync_delay_at(now, 1.0 / 120, 1, &slot, &period) <= 2.0 / 120);
+    CHECK(host_present_vsync_delay_at(now, 1.0 / 120, 1, &slot, &period) <= 3.0 / 120);
+    CHECK(host_present_vsync_delay_at(now, 1.0 / 60, 1, &slot, &period) <= 2.0 / 60);
+    CHECK(host_present_vsync_delay_at(now, 1.0 / 60, 1, &slot, &period) <= 3.0 / 60);
+    CHECK(host_present_vsync_delay_at(now, 1.0 / 120, 1, &slot, &period) <= 2.0 / 120);
+}
+
 static void test_presenter_render_resolution() {
     host_present_test_begin();
     host_set_render_resolution(3840, 2160);
@@ -10060,6 +10086,7 @@ int main(int argc, char **argv) {
         void (*fn)();
     } plain[] = {
         {"game path", test_game_path},
+        {"vsync delay across a refresh change", test_vsync_delay_survives_a_refresh_change},
         {"bundled General MIDI bank", test_bundled_general_midi},
         {"controls layouts resource", test_controls_layouts_resource},
         {"display settings bridge", test_display_settings_bridge},

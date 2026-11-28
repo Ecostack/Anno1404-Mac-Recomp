@@ -70,3 +70,30 @@ def test_a_popped_jump_goes_only_to_pushed_continuations():
     text = translate(listing)
     assert "L_0040110e:" in text
     assert "00401117" not in text
+
+
+def test_imported_process_and_thread_exit_have_no_fallthrough():
+    """An absolute IAT call to an exit API ends the original guest path."""
+    for name in ("ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit"):
+        image = NoImage()
+        image.iat_names = {0x500000: name}
+        tr = T.Translator(image, {FN}, Opts())
+        fn = T.Function(FN, "exit_wrapper", 6,
+                        T.parse_listing_text("00401100  CALL dword ptr [0x00500000]\n"))
+        fn.measure(image)
+        assert tr.never_returns(fn.insns[0]), name
+        tr.prepare(fn)
+        text = "\n".join(tr.translate(fn))
+        assert "recomp_jump(c, 0x401106u)" not in text, name
+
+
+def test_ordinary_or_computed_import_call_keeps_its_return_path():
+    image = NoImage()
+    image.iat_names = {0x500000: "Sleep", 0x500004: "ExitThread",
+                       0x500008: "TerminateProcess", 0x50000c: "RaiseException"}
+    tr = T.Translator(image, {FN}, Opts())
+    for instruction in ("CALL dword ptr [0x00500000]", "CALL EAX",
+                        "CALL dword ptr [EAX + 0x00500004]",
+                        "CALL dword ptr [0x00500008]", "CALL dword ptr [0x0050000c]"):
+        ins = T.parse_listing_text("00401100  " + instruction + "\n")[0]
+        assert not tr.never_returns(ins), instruction

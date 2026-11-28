@@ -77,6 +77,8 @@ struct BootOptions {
     // runtime waits on its own condition variable, which is exactly right when
     // there is no host to service.
     int (*idle_wait)(double seconds) = nullptr;
+    // Interrupts idle_wait from another thread.
+    void (*idle_wake)() = nullptr;
 
     // Prints the host's run summary. Called by the host itself on a normal
     // return, and by boot when the watchdog or a fault ends the run, so a run

@@ -17,8 +17,10 @@
 // rendering actually asks for.
 #include "com.h"
 #include "dx.h"
+#include "d3dx9_support.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "../platform/os.h"
 
 #include <string.h>
 #include <math.h>
@@ -261,6 +263,7 @@ void X_D3DXVec3Normalize(X86 *c) {
 #include <unordered_map>
 #include <cctype>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -355,6 +358,9 @@ struct FxParam {
     std::vector<uint32_t> annotations; // indices into FxEffect::annotations
     bool shared = false;               // D3DX_PARAMETER_SHARED: one value across the effect pool
     uint64_t stamp = 0;                // g_param_stamp at the last write
+    // A sampler's texture parameter, found by name once: -2 not yet looked
+    // up, -1 none. The effect fixes the name; the lookup ran on every bind.
+    int32_t sampler_texture_param = -2;
 };
 // Counts parameter writes, so a result computed from parameters can tell
 // whether any of them changed.
@@ -362,12 +368,27 @@ static uint64_t g_param_stamp = 1;
 static inline void param_touched(FxParam &p) {
     p.stamp = ++g_param_stamp;
 }
+// What a shader's constant table resolved to in one effect, and when it was
+// last bound: the registers' generation it left and g_param_stamp at that time.
+struct CtabBind {
+    std::vector<int32_t> params;
+    uint64_t gen = ~0ull, stamp = 0;
+};
+struct CtabConst;
+// A pass's way to those two without a hash lookup each: neither table erases.
+struct PassBind {
+    uint64_t key = 0;
+    const std::vector<CtabConst> *table = nullptr;
+    CtabBind *memo = nullptr;
+};
 struct FxPass {
     std::string name;
     std::vector<FxState> states;
     uint32_t guest_name = 0, guest_vs = 0, guest_ps = 0;
     std::vector<uint32_t> annotations;
-    std::string label; // effect/technique/pass, for diagnostics
+    std::string label;        // effect/technique/pass, for diagnostics
+    uint64_t reported_ps = 0; // the pixel shader the diagnostics last described
+    PassBind bound[2];        // the vertex and the pixel shader
 };
 struct FxTechnique {
     std::string name;
@@ -392,13 +413,27 @@ struct FxEffect {
     std::vector<FxParam> annotations;
     std::map<uint32_t, FxObject> objects;
     uint32_t technique = 0, pass = 0xffffffffu, device = 0;
-    uint32_t pool = 0; // the ID3DXEffectPool object it was created with
-    uint32_t self = 0; // its COM object id
+    uint32_t pool = 0;                      // the ID3DXEffectPool object it was created with
+    uint32_t self = 0;                      // its COM object id
+    std::vector<uint8_t> compiled_bytecode; // compiler output before guest mutation
+    bool owns_device_pool = false;          // memory-created effects retain their dependencies
+    // What Begin saved for End to restore, while `saving`. The copy is kept
+    // between Begin/End pairs: nearly every draw is one, and allocating it
+    // anew each time showed up on the main thread.
+    std::unique_ptr<D9Pipeline> saved_pipeline;
+    bool saving = false;
+    uint32_t begin_flags = 0;
+    bool touched_rs[256] = {}, touched_tss[8][33] = {};
+    bool touched_sampler[20][14] = {}, touched_texture[20] = {};
+    bool touched_vs_const[256] = {}, touched_ps_const[32] = {};
+    // Those set so far, as kind << 16 | index: End restores a few of the
+    // thousand flags, and it comes around every few draws.
+    std::vector<uint32_t> touched_log;
     // Lookups the per-draw path makes, built on first use: parameter index by
     // name, and for each program (by code key) the parameter behind each of
     // its constant table entries (-1: none).
     std::unordered_map<std::string, uint32_t> param_index;
-    std::unordered_map<uint64_t, std::vector<int32_t>> ctab_params;
+    std::unordered_map<uint64_t, CtabBind> ctab_params;
     // Shared parameters: for each parameter index, the same parameter in the
     // other effects of the pool, valid while pool_generation matches.
     std::unordered_map<uint32_t, std::vector<struct FxParam *>> peers;
@@ -658,19 +693,22 @@ static const uint32_t H_PARAM = 0xF1000000u, H_TECH = 0xF2000000u, H_PASS = 0xF3
 
 static FxEffect *this_fx(X86 *c) {
     ComObj *o = com_this_arg(c);
-    if (!o || o->kind != K_D3DXEFFECT)
+    if (!o || (o->kind != K_D3DXEFFECT && o->kind != K_D3DXEFFECTCOMPILER))
         return nullptr;
     // The last effect asked for, while no effect has come or gone since.
-    static thread_local uint32_t last_id = 0;
-    static thread_local uint64_t last_generation = 0;
-    static thread_local FxEffect *last = nullptr;
-    if (last && last_id == o->id && last_generation == g_effect_generation)
-        return last;
+    struct Last {
+        uint32_t id;
+        uint64_t generation;
+        FxEffect *effect;
+    };
+    static thread_local Last last = {0, 0, nullptr};
+    if (last.effect && last.id == o->id && last.generation == g_effect_generation)
+        return last.effect;
     auto it = effects().find(o->id);
-    last = it == effects().end() ? nullptr : &it->second;
-    last_id = o->id;
-    last_generation = g_effect_generation;
-    return last;
+    last.effect = it == effects().end() ? nullptr : &it->second;
+    last.id = o->id;
+    last.generation = g_effect_generation;
+    return last.effect;
 }
 
 static bool same_name(const std::string &a, const std::string &b) {
@@ -824,6 +862,8 @@ static void read_guest_matrix(uint32_t addr, float m[16], bool transpose) {
 struct CtabConst {
     std::string name;
     uint16_t set = 0, index = 0, count = 0, cls = 0, rows = 0, cols = 0;
+    // The constant table's DefaultValue: four floats per register, or empty.
+    std::vector<float> def;
 };
 
 // The constant table fxc puts in the first comment block of a shader.
@@ -861,6 +901,14 @@ static std::vector<CtabConst> ctab_parse(const std::vector<uint8_t> &code) {
         c.index = (uint16_t)(w >> 16);
         c.count = (uint16_t)(r.at(ci + 8) & 0xffff);
         uint32_t type_off = r.at(ci + 12);
+        if (uint32_t def_off = r.at(ci + 16);
+            def_off && c.set == 2 && base + def_off + 16u * c.count <= code.size())
+            for (uint32_t k = 0; k < 4u * c.count && k < 4u * 256; ++k) {
+                uint32_t bits = r.at(base + def_off + 4u * k);
+                float f;
+                memcpy(&f, &bits, 4);
+                c.def.push_back(f);
+            }
         uint32_t tw = r.at(base + type_off);
         c.cls = (uint16_t)(tw & 0xffff);
         uint32_t dims = r.at(base + type_off + 4);
@@ -902,29 +950,93 @@ static FxParam *param_named(FxEffect &fx, const std::string &name) {
 
 // The texture a sampler parameter reads, through the name its texture state
 // carries.
-static uint32_t sampler_texture(FxEffect &fx, const FxParam &sampler) {
-    for (const FxState &s : sampler.sampler)
-        if (s.op == FXS_SAMPLER_TEXTURE) {
-            auto it = fx.objects.find(s.object());
-            if (it == fx.objects.end() || it->second.param.empty())
-                continue;
-            if (FxParam *tex = param_named(fx, it->second.param))
-                return tex->texture;
-        }
-    return 0;
+static uint32_t sampler_texture(FxEffect &fx, FxParam &sampler) {
+    if (sampler.sampler_texture_param == -2) {
+        sampler.sampler_texture_param = -1;
+        for (const FxState &s : sampler.sampler)
+            if (s.op == FXS_SAMPLER_TEXTURE) {
+                auto it = fx.objects.find(s.object());
+                if (it == fx.objects.end() || it->second.param.empty())
+                    continue;
+                const int32_t i = param_index_of(fx, it->second.param);
+                if (i >= 0) {
+                    sampler.sampler_texture_param = i;
+                    break;
+                }
+            }
+    }
+    const int32_t i = sampler.sampler_texture_param;
+    return i >= 0 && size_t(i) < fx.params.size() ? fx.params[size_t(i)].texture : 0;
 }
 
 struct D9Pipeline;
 static void apply_state(FxEffect &fx, D9Pipeline &pl, const FxState &s, uint32_t sampler_stage);
 
+// `sampler_base` is where the program's sampler registers start in the
+// pipeline: 0 for a pixel shader, 16 for a vertex shader's four samplers.
+// Kinds of state an effect pass can change, for FxEffect::touched_log.
+enum : uint32_t {
+    FX_TOUCH_RS,
+    FX_TOUCH_TSS,
+    FX_TOUCH_TEXTURE,
+    FX_TOUCH_SAMPLER,
+    FX_TOUCH_VS,
+    FX_TOUCH_PS,
+};
+static inline void fx_touch(FxEffect &fx, bool &flag, uint32_t kind, uint32_t index) {
+    if (flag)
+        return;
+    flag = true;
+    fx.touched_log.push_back(kind << 16 | index);
+}
+// Clears what the log says was set, as Begin starts afresh.
+static void fx_touched_forget(FxEffect &fx) {
+    for (uint32_t touched : fx.touched_log) {
+        const uint32_t i = touched & 0xffffu;
+        switch (touched >> 16) {
+        case FX_TOUCH_RS:
+            fx.touched_rs[i] = false;
+            break;
+        case FX_TOUCH_TSS:
+            fx.touched_tss[i / 33][i % 33] = false;
+            break;
+        case FX_TOUCH_TEXTURE:
+            fx.touched_texture[i] = false;
+            break;
+        case FX_TOUCH_SAMPLER:
+            fx.touched_sampler[i / 14][i % 14] = false;
+            break;
+        case FX_TOUCH_VS:
+            fx.touched_vs_const[i] = false;
+            break;
+        case FX_TOUCH_PS:
+            fx.touched_ps_const[i] = false;
+            break;
+        }
+    }
+    fx.touched_log.clear();
+}
+
 static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, float (*reg)[4],
-                               uint32_t limit, D9Pipeline &pl, uint32_t *missing,
-                               uint64_t key = 0) {
+                               uint32_t limit, D9Pipeline &pl, uint32_t *missing, uint64_t key = 0,
+                               uint32_t sampler_base = 0, PassBind *cached = nullptr) {
     uint32_t bound = 0;
     if (!key)
         key = d9sh::code_key(code.data(), code.size());
-    const std::vector<CtabConst> &table = ctab_of(code, key);
-    std::vector<int32_t> &resolved = fx.ctab_params[key];
+    if (cached && cached->key != key) {
+        cached->table = &ctab_of(code, key);
+        cached->memo = &fx.ctab_params[key];
+        cached->key = key;
+    }
+    const std::vector<CtabConst> &table = cached ? *cached->table : ctab_of(code, key);
+    CtabBind &memo = cached ? *cached->memo : fx.ctab_params[key];
+    std::vector<int32_t> &resolved = memo.params;
+    // Nearly every parameter is unchanged from one commit to the next: while
+    // the registers still hold what this bind left (a preshader's scratch
+    // registers never count), only parameters written since are copied.
+    const int file = reg == pl.vconst ? 0 : reg == pl.pconst ? 1 : -1;
+    const bool holds = file >= 0 && memo.gen == pl.const_gen[file];
+    bool wrote = false;
     if (resolved.size() != table.size()) {
         resolved.resize(table.size());
         for (size_t i = 0; i < table.size(); ++i)
@@ -934,10 +1046,13 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
         const CtabConst &c = table[ci];
         FxParam *p = resolved[ci] < 0 ? nullptr : &fx.params[(size_t)resolved[ci]];
         if (c.set == 3) { // a sampler: register index is the stage
-            if (p && c.index < 16) {
-                pl.sampler_tex[c.index] = sampler_texture(fx, *p);
+            if (p && c.index < (sampler_base ? 4u : 16u)) {
+                const uint32_t stage = sampler_base + c.index;
+                if (fx.saving)
+                    fx_touch(fx, fx.touched_texture[stage], FX_TOUCH_TEXTURE, stage);
+                pl.sampler_tex[stage] = sampler_texture(fx, *p);
                 for (const FxState &s : p->sampler)
-                    apply_state(fx, pl, s, c.index);
+                    apply_state(fx, pl, s, stage);
                 ++bound;
             } else {
                 ++*missing;
@@ -946,13 +1061,57 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
         }
         if (c.set != 2) // bool and int registers are not modelled yet
             continue;
+        if (holds && (p ? p->t.numeric() && p->stamp <= memo.stamp : !c.def.empty())) {
+            ++bound;
+            continue;
+        }
         if (!p || !p->t.numeric()) {
+            // A constant no parameter feeds keeps its constant-table default:
+            // vkd3d leaves an initialised global or static const as a uniform
+            // with a default where fxc folds it into the shader as a literal.
+            if (!p && !c.def.empty()) {
+                for (uint32_t r = 0; r < c.count && c.index + r < limit && 4 * r + 3 < c.def.size();
+                     ++r)
+                    for (uint32_t k = 0; k < 4; ++k)
+                        reg[c.index + r][k] = c.def[4 * r + k];
+                ++bound;
+                wrote = true;
+                continue;
+            }
             ++*missing;
             continue;
         }
         ++bound;
+        wrote = true;
+        if (fx.saving)
+            for (uint32_t r = 0; r < c.count && c.index + r < limit; ++r)
+                if (reg == pl.vconst)
+                    fx_touch(fx, fx.touched_vs_const[c.index + r], FX_TOUCH_VS, c.index + r);
+                else
+                    fx_touch(fx, fx.touched_ps_const[c.index + r], FX_TOUCH_PS, c.index + r);
+        // Float parameters, nearly all of them, are read straight from their
+        // value: going through param_get_float checked bounds and type for
+        // every component of every constant of every draw.
+        const bool flt = p->t.type == FXT_FLOAT;
+        const float *pv = flt ? reinterpret_cast<const float *>(p->value.data()) : nullptr;
+        const uint32_t slots = param_slots(*p);
         if (c.cls == FXC_MATRIX_ROWS || c.cls == FXC_MATRIX_COLUMNS) {
             uint32_t pr = p->t.rows ? p->t.rows : 1, pc = p->t.cols ? p->t.cols : 1;
+            if (flt) {
+                const uint32_t step =
+                    c.cls == FXC_MATRIX_COLUMNS ? (c.cols ? c.cols : 4) : (c.rows ? c.rows : 4);
+                for (uint32_t r = 0; r < c.count && c.index + r < limit; ++r) {
+                    const uint32_t el = r / step, line = r % step;
+                    float *out = reg[c.index + r];
+                    for (uint32_t k = 0; k < 4; ++k) {
+                        const uint32_t row = c.cls == FXC_MATRIX_COLUMNS ? k : line;
+                        const uint32_t col = c.cls == FXC_MATRIX_COLUMNS ? line : k;
+                        const uint32_t i = el * pr * pc + row * pc + col;
+                        out[k] = (row < pr && col < pc && i < slots) ? pv[i] : 0.0f;
+                    }
+                }
+                continue;
+            }
             for (uint32_t r = 0; r < c.count && c.index + r < limit; ++r) {
                 uint32_t el = c.cls == FXC_MATRIX_COLUMNS ? r / (c.cols ? c.cols : 4)
                                                           : r / (c.rows ? c.rows : 4);
@@ -968,15 +1127,35 @@ static uint32_t bind_constants(FxEffect &fx, const std::vector<uint8_t> &code, f
             }
         } else {
             // Each element of a scalar or vector starts a new register.
-            uint32_t n = param_slots(*p);
+            uint32_t n = slots;
             uint32_t per = (p->t.rows ? p->t.rows : 1) * (p->t.cols ? p->t.cols : 1);
             if (per > 4)
                 per = 4;
+            if (flt) {
+                for (uint32_t r = 0; r < c.count && c.index + r < limit; ++r) {
+                    float *out = reg[c.index + r];
+                    const uint32_t from = r * per;
+                    const uint32_t have = from < n ? std::min(per, n - from) : 0;
+                    if (have == 4) { // the usual register: a fixed copy the compiler inlines
+                        memcpy(out, pv + from, 16);
+                        continue;
+                    }
+                    for (uint32_t k = 0; k < 4; ++k)
+                        out[k] = k < have ? pv[from + k] : 0.0f;
+                }
+                continue;
+            }
             for (uint32_t r = 0; r < c.count && c.index + r < limit; ++r)
                 for (uint32_t k = 0; k < 4; ++k)
                     reg[c.index + r][k] =
                         (k < per && r * per + k < n) ? param_get_float(*p, r * per + k) : 0.0f;
         }
+    }
+    if (file >= 0) {
+        if (wrote)
+            ++pl.const_gen[file];
+        memo.gen = pl.const_gen[file];
+        memo.stamp = g_param_stamp;
     }
     return bound;
 }
@@ -1158,7 +1337,7 @@ static bool state_preshader(FxEffect &fx, D9Pipeline &pl, const FxState &s, floa
         auto it = fx.ctab_params.find(s.preshader_key);
         bool fresh = it != fx.ctab_params.end();
         if (fresh)
-            for (int32_t i : it->second)
+            for (int32_t i : it->second.params)
                 if (i >= 0 && fx.params[(size_t)i].stamp > s.pres_stamp) {
                     fresh = false;
                     break;
@@ -1219,20 +1398,30 @@ static void apply_state(FxEffect &fx, D9Pipeline &pl, const FxState &s, uint32_t
         if (!state_value(fx, pl, s, &v))
             return;
         uint32_t rs = kFxRenderState[s.op];
+        if (fx.saving)
+            fx_touch(fx, fx.touched_rs[rs], FX_TOUCH_RS, rs);
         if (pl.rs[rs] != v || !pl.rs_set[rs]) {
             pl.rs[rs] = v;
             pl.rs_set[rs] = true;
             pl.states_changed();
         }
     } else if (s.op < 121) {
-        if (s.index < 8 && state_value(fx, pl, s, &v))
+        if (s.index < 8 && state_value(fx, pl, s, &v)) {
+            if (fx.saving)
+                fx_touch(fx, fx.touched_tss[s.index][kFxStageState[s.op - 103]], FX_TOUCH_TSS,
+                         s.index * 33u + kFxStageState[s.op - 103]);
             pl.tss[s.index][kFxStageState[s.op - 103]] = v;
+        }
     } else if (s.op >= FXS_SAMPLER_FIRST && s.op <= FXS_SAMPLER_LAST) {
         uint32_t stage = sampler_stage != 0xffffffffu ? sampler_stage : s.index;
-        if (stage < 16 && state_value(fx, pl, s, &v) &&
-            pl.sampler_state[stage][s.op - FXS_SAMPLER_FIRST + 1] != v) {
-            pl.sampler_state[stage][s.op - FXS_SAMPLER_FIRST + 1] = v;
-            pl.states_changed();
+        if (stage < 20 && state_value(fx, pl, s, &v)) {
+            if (fx.saving)
+                fx_touch(fx, fx.touched_sampler[stage][s.op - FXS_SAMPLER_FIRST + 1],
+                         FX_TOUCH_SAMPLER, stage * 14u + (s.op - FXS_SAMPLER_FIRST + 1));
+            if (pl.sampler_state[stage][s.op - FXS_SAMPLER_FIRST + 1] != v) {
+                pl.sampler_state[stage][s.op - FXS_SAMPLER_FIRST + 1] = v;
+                pl.states_changed();
+            }
         }
     }
 }
@@ -1272,16 +1461,60 @@ static void apply_pass(FxEffect &fx) {
     // A pass may also bind a texture to a stage directly.
     for (const FxState &s : pass.states)
         if (s.op == FXS_SAMPLER_TEXTURE && s.index < 16) {
+            if (fx.saving)
+                fx_touch(fx, fx.touched_texture[s.index], FX_TOUCH_TEXTURE, s.index);
             auto it = fx.objects.find(s.object());
             if (it != fx.objects.end() && !it->second.param.empty())
                 if (FxParam *tex = param_named(fx, it->second.param))
                     pl.sampler_tex[s.index] = tex->texture;
         }
     uint32_t missing = 0;
-    uint32_t bound = bind_constants(fx, pl.vs.vec(), pl.vconst, 256, pl, &missing, pl.vs_key);
-    bound += bind_constants(fx, pl.ps.vec(), pl.pconst, 32, pl, &missing, pl.ps_key);
-    static uint32_t reported = 0;
-    if (++reported <= 16) {
+    uint32_t bound = bind_constants(fx, pl.vs.vec(), pl.vconst, 256, pl, &missing, pl.vs_key, 16,
+                                    &pass.bound[0]);
+    bound +=
+        bind_constants(fx, pl.ps.vec(), pl.pconst, 32, pl, &missing, pl.ps_key, 0, &pass.bound[1]);
+    // Once per pass: what it bound, and each pixel-shader sampler by name.
+    static std::set<std::string> reported;
+    if (pass.reported_ps != pl.ps_key && (pass.reported_ps = pl.ps_key, true) &&
+        reported.insert(pass.label + "/" + std::to_string(pl.ps_key)).second) {
+        std::string named;
+        for (const CtabConst &k : ctab_of(pl.ps.vec(), pl.ps_key))
+            if (k.set == 3) {
+                FxParam *param = param_named(fx, k.name);
+                named += " " + k.name + "@s" + std::to_string(k.index) + "=" +
+                         std::to_string(k.index < 20 ? pl.sampler_tex[k.index] : 0) +
+                         (param ? "" : "(no parameter)");
+            }
+        if (!named.empty())
+            LOGW("d3dx9: pass %s samplers:%s", pass.label.c_str(), named.c_str());
+        // And each float constant: name@cN = the values the pass leaves there.
+        std::string consts;
+        for (const CtabConst &k : ctab_of(pl.ps.vec(), pl.ps_key))
+            if (k.set == 2 && k.index < 32) {
+                char one[160];
+                snprintf(one, sizeof one, " %s@c%u%s=(%g,%g,%g,%g)", k.name.c_str(), k.index,
+                         param_named(fx, k.name) ? "" : "(no parameter)", pl.pconst[k.index][0],
+                         pl.pconst[k.index][1], pl.pconst[k.index][2], pl.pconst[k.index][3]);
+                consts += one;
+            }
+        if (!consts.empty())
+            LOGW("d3dx9: pass %s constants:%s", pass.label.c_str(), consts.c_str());
+        std::string vconsts;
+        for (const CtabConst &k : ctab_of(pl.vs.vec(), pl.vs_key)) {
+            char one[200];
+            snprintf(one, sizeof one, " %s@%c%u+%u%s%s=(%g,%g,%g,%g)", k.name.c_str(),
+                     k.set == 2   ? 'c'
+                     : k.set == 3 ? 's'
+                                  : 'r',
+                     k.index, k.count, param_named(fx, k.name) ? "" : "(no parameter)",
+                     k.def.empty() ? "" : "(default)", k.index < 256 ? pl.vconst[k.index][0] : 0.f,
+                     k.index < 256 ? pl.vconst[k.index][1] : 0.f,
+                     k.index < 256 ? pl.vconst[k.index][2] : 0.f,
+                     k.index < 256 ? pl.vconst[k.index][3] : 0.f);
+            vconsts += one;
+        }
+        if (!vconsts.empty())
+            LOGW("d3dx9: pass %s vertex constants:%s", pass.label.c_str(), vconsts.c_str());
         char samplers[160] = "";
         size_t used = 0;
         for (int i = 0; i < 4; ++i) {
@@ -1782,6 +2015,17 @@ void Fx_SetTechnique(X86 *c) {
     fx->technique = (uint32_t)t;
     com_ret(c, D3D_OKX);
 }
+// Begin's answer for a technique handle: how many passes it has. The queue
+// gives it to the guest at once and leaves Begin itself for later, so this
+// reads only what no call changes after the effect is created.
+bool d3dx9_technique_passes(X86 *c, uint32_t technique, uint32_t *passes) {
+    FxEffect *fx = this_fx(c);
+    int32_t t = fx ? tech_of(*fx, technique) : -1;
+    if (t < 0)
+        return false;
+    *passes = (uint32_t)fx->techniques[(size_t)t].passes.size();
+    return true;
+}
 void Fx_GetCurrentTechnique(X86 *c) {
     FxEffect *fx = this_fx(c);
     set_eax(c, fx && fx->technique < fx->techniques.size() ? H_TECH | fx->technique : 0);
@@ -1820,6 +2064,23 @@ void Fx_Begin(X86 *c) {
                      : 0;
     if (out)
         wr32(out, n);
+    fx->begin_flags = arg(c, 2);
+    fx->saving = false;
+    fx_touched_forget(*fx);
+    // The first bind of each shader after this one is a full one: it is what
+    // marks the registers End puts back.
+    if (fx->device) {
+        D9Pipeline &pl = d9_pipeline(fx->device);
+        ++pl.const_gen[0];
+        ++pl.const_gen[1];
+    }
+    if (!(fx->begin_flags & 1) && fx->device) {
+        if (fx->saved_pipeline)
+            *fx->saved_pipeline = d9_pipeline(fx->device);
+        else
+            fx->saved_pipeline = std::make_unique<D9Pipeline>(d9_pipeline(fx->device));
+        fx->saving = true;
+    }
     fx->pass = 0xffffffffu;
     com_ret(c, D3D_OKX);
 }
@@ -1846,6 +2107,50 @@ void Fx_EndPass(X86 *c) {
     com_ret(c, D3D_OKX);
 }
 void Fx_End(X86 *c) {
+    FxEffect *fx = this_fx(c);
+    if (fx && fx->saving) {
+        D9Pipeline &pl = d9_pipeline(fx->device), &saved = *fx->saved_pipeline;
+        const bool samplers = !(fx->begin_flags & 4), shaders = !(fx->begin_flags & 2);
+        for (uint32_t touched : fx->touched_log) {
+            const uint32_t i = touched & 0xffffu;
+            switch (touched >> 16) {
+            case FX_TOUCH_RS:
+                pl.rs[i] = saved.rs[i];
+                pl.rs_set[i] = saved.rs_set[i];
+                break;
+            case FX_TOUCH_TSS:
+                pl.tss[i / 33][i % 33] = saved.tss[i / 33][i % 33];
+                break;
+            case FX_TOUCH_TEXTURE:
+                if (samplers)
+                    pl.sampler_tex[i] = saved.sampler_tex[i];
+                break;
+            case FX_TOUCH_SAMPLER:
+                if (samplers)
+                    pl.sampler_state[i / 14][i % 14] = saved.sampler_state[i / 14][i % 14];
+                break;
+            case FX_TOUCH_VS:
+                if (shaders)
+                    memcpy(pl.vconst[i], saved.vconst[i], sizeof pl.vconst[i]);
+                break;
+            case FX_TOUCH_PS:
+                if (shaders)
+                    memcpy(pl.pconst[i], saved.pconst[i], sizeof pl.pconst[i]);
+                break;
+            }
+        }
+        if (shaders) {
+            pl.vs = saved.vs;
+            pl.ps = saved.ps;
+            pl.vs_key = saved.vs_key;
+            pl.ps_key = saved.ps_key;
+            pl.label = nullptr;
+        }
+        ++pl.const_gen[0];
+        ++pl.const_gen[1];
+        pl.states_changed();
+        fx->saving = false;
+    }
     Fx_EndPass(c);
 }
 void Fx_OnLostDevice(X86 *c) {
@@ -1878,6 +2183,12 @@ static void fx_destroy(ComObj *o) {
     for (FxParam &p : it->second.params)
         if (ComObj *tex = com_get(p.texture))
             com_release(tex);
+    if (it->second.owns_device_pool) {
+        if (ComObj *dev = com_get(it->second.device))
+            com_release(dev);
+        if (ComObj *pool = com_get(it->second.pool))
+            com_release(pool);
+    }
     effects().erase(it);
     ++g_effect_generation;
 }
@@ -2124,7 +2435,180 @@ void X_D3DXCreateEffectFromResourceA(X86 *c) {
     set_eax(c, D3D_OKX);
 }
 
+// In-memory compiled fx_2_0 uses the existing native effect parser and pass
+// pipeline. Source HLSL requires a compiler; its absence is an explicit error
+// with a real ID3DXBuffer diagnostic, never a successful empty effect.
+static void effect_diagnostic(uint32_t out, const char *message) {
+    if (out && gm_valid(out, 4))
+        wr32(out, d3dx9_buffer(message, uint32_t(strlen(message) + 1)));
+}
+static void X_D3DXCreateEffect(X86 *c) {
+    uint32_t out = arg(c, 7), error = arg(c, 8), src = arg(c, 1), size = arg(c, 2);
+    if (!out || !gm_valid(out, 4) || (error && !gm_valid(error, 4))) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    wr32(out, 0);
+    if (error)
+        wr32(error, 0);
+    ComObj *dev = com_this(arg(c, 0)), *pool = arg(c, 6) ? com_this(arg(c, 6)) : nullptr;
+    if (!dev || dev->kind != K_D3D9DEVICE || !src || !size || !gm_valid(src, size) ||
+        (arg(c, 6) && (!pool || pool->kind != K_D3DXEFFECTPOOL))) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    std::vector<uint8_t> code;
+    std::string diagnostic;
+    const uint8_t *bytes = gm_ptr(src);
+    size_t length = size;
+    if (size < 4 || rd32(src) != 0xfeff0901u) {
+        uint32_t hr =
+            d3dx9_compile_effect(c, src, size, arg(c, 3), arg(c, 4), arg(c, 5), code, diagnostic);
+        if (!diagnostic.empty())
+            effect_diagnostic(error, diagnostic.c_str());
+        if (hr) {
+            set_eax(c, hr);
+            return;
+        }
+        bytes = code.data();
+        length = code.size();
+    }
+    FxEffect fx;
+    if (!fx_parse(bytes, length, fx)) {
+        effect_diagnostic(error, "Invalid or unsupported fx_2_0 effect.");
+        set_eax(c, 0x88760b59u);
+        return;
+    }
+    ComObj *o = com_new(K_D3DXEFFECT);
+    uint32_t view = o ? com_view(o, IF_D3DXEFFECT) : 0;
+    if (!view) {
+        if (o)
+            com_release(o);
+        set_eax(c, 0x8007000eu);
+        return;
+    }
+    fx.self = o->id;
+    fx.device = dev->id;
+    fx.pool = pool ? pool->id : 0;
+    fx.owns_device_pool = true;
+    fx.resource = "memory";
+    com_addref(dev);
+    if (pool)
+        com_addref(pool);
+    o->dev_d3d = dev->id;
+    effects()[o->id] = std::move(fx);
+    join_pool(o->id);
+    ++g_effect_generation;
+    wr32(out, view);
+    set_eax(c, 0);
+}
+static void Compiler_CompileEffect(X86 *c) {
+    FxEffect *fx = this_fx(c);
+    uint32_t out = arg(c, 2), error = arg(c, 3);
+    if (!fx || !out || !gm_valid(out, 4) || (error && !gm_valid(error, 4))) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    wr32(out, 0);
+    if (error)
+        wr32(error, 0);
+    for (const FxParam &p : fx->params)
+        if (p.stamp) {
+            effect_diagnostic(error, "Compiling modified effect defaults is not implemented.");
+            set_eax(c, E_NOTIMPLX);
+            return;
+        }
+    uint32_t view =
+        d3dx9_buffer(fx->compiled_bytecode.data(), uint32_t(fx->compiled_bytecode.size()));
+    wr32(out, view);
+    set_eax(c, view ? 0 : 0x8007000eu);
+}
+static void Compiler_SetLiteral(X86 *c) {
+    FxEffect *fx = this_fx(c);
+    FxParam *p = fx ? param_of(*fx, arg(c, 1)) : nullptr;
+    set_eax(c, !p ? D3DERR_INVALIDCALLX : arg(c, 2) ? E_NOTIMPLX : 0);
+}
+static void Compiler_GetLiteral(X86 *c) {
+    FxEffect *fx = this_fx(c);
+    uint32_t out = arg(c, 2);
+    if (!fx || !param_of(*fx, arg(c, 1)) || !out || !gm_valid(out, 4)) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    wr32(out, 0);
+    set_eax(c, 0);
+}
+static void Compiler_CompileShader(X86 *c) {
+    for (unsigned i : {4u, 5u, 6u})
+        if (arg(c, i) && gm_valid(arg(c, i), 4))
+            wr32(arg(c, i), 0);
+    set_eax(c, E_NOTIMPLX);
+}
+static void X_D3DXCreateEffectCompiler(X86 *c) {
+    uint32_t out = arg(c, 5), error = arg(c, 6);
+    if (!out || !gm_valid(out, 4) || (error && !gm_valid(error, 4))) {
+        set_eax(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    wr32(out, 0);
+    if (error)
+        wr32(error, 0);
+    std::vector<uint8_t> code;
+    std::string diagnostic;
+    uint32_t hr = d3dx9_compile_effect(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4),
+                                       code, diagnostic);
+    if (!diagnostic.empty())
+        effect_diagnostic(error, diagnostic.c_str());
+    if (hr) {
+        LOGW("d3dx9: effect compiler failed (%08x): %s", hr,
+             diagnostic.empty() ? "no diagnostic" : diagnostic.c_str());
+        // RECOMP_DUMP_EFFECT_SOURCE names a file for the first failing
+        // source; a name with %d gets every failing source, numbered.
+        static unsigned dumped = 0;
+        const char *dump = recomp_env("DUMP_EFFECT_SOURCE");
+        const bool numbered = dump && strstr(dump, "%d");
+        if ((numbered || !dumped) && dump && *dump && gm_valid(arg(c, 0), arg(c, 1))) {
+            char name[1024];
+            snprintf(name, sizeof name, numbered ? dump : "%s", numbered ? (int)dumped : 0);
+            if (!numbered)
+                snprintf(name, sizeof name, "%s", dump);
+            if (FILE *file = fopen(name, "wb")) {
+                fwrite(gm_ptr(arg(c, 0)), 1, arg(c, 1), file);
+                fclose(file);
+                ++dumped;
+            }
+        }
+        set_eax(c, hr);
+        return;
+    }
+    FxEffect fx;
+    if (!fx_parse(code.data(), code.size(), fx)) {
+        LOGW("d3dx9: effect compiler produced an unsupported fx_2_0 effect (%zu bytes)",
+             code.size());
+        effect_diagnostic(error, "The compiled effect format is not supported.");
+        set_eax(c, 0x88760b59u);
+        return;
+    }
+    ComObj *o = com_new(K_D3DXEFFECTCOMPILER);
+    uint32_t view = o ? com_view(o, IF_D3DXEFFECTCOMPILER) : 0;
+    if (!view) {
+        if (o)
+            com_release(o);
+        set_eax(c, 0x8007000eu);
+        return;
+    }
+    fx.self = o->id;
+    fx.resource = "compiler";
+    fx.compiled_bytecode = std::move(code);
+    effects()[o->id] = std::move(fx);
+    ++g_effect_generation;
+    wr32(out, view);
+    set_eax(c, 0);
+}
+
 static const ImportShim g_d3dx9_exports[] = {
+    {"d3dx9_40.dll", "D3DXCreateEffect", 9, X_D3DXCreateEffect},
+    {"d3dx9_40.dll", "D3DXCreateEffectCompiler", 7, X_D3DXCreateEffectCompiler},
     {"d3dx9_26.dll", "D3DXCreateEffectPool", 1, X_D3DXCreateEffectPool},
     {"d3dx9_26.dll", "D3DXCreateEffectFromResourceA", 9, X_D3DXCreateEffectFromResourceA},
     {"d3dx9_26.dll", "D3DXMatrixMultiply", 3, X_D3DXMatrixMultiply},
@@ -2141,19 +2625,43 @@ static const ImportShim g_d3dx9_exports[] = {
 };
 
 void d3dx9_reset() {
+    extern void d3dx9_font_reset();
+    d3dx9_font_reset();
     effects().clear();
 }
 
 void d3dx9_register() {
+    extern void d3dx9_math_register();
     static bool done = false;
     if (done)
         return;
     done = true;
+    d3dx9_math_register();
+    d3dx9_resources_register();
+    extern void d3dx9_font_register();
+    d3dx9_font_register();
     com_define(IF_D3DXEFFECTPOOL, "d3dx9_26.dll", "ID3DXEffectPool", g_effect_pool,
                std::size(g_effect_pool));
     com_define(IF_D3DXEFFECT, "d3dx9_26.dll", "ID3DXEffect", g_effect, std::size(g_effect));
     com_bind(IF_D3DXEFFECTPOOL, K_D3DXEFFECTPOOL);
     com_bind(IF_D3DXEFFECT, K_D3DXEFFECT);
     com_set_destructor(K_D3DXEFFECT, fx_destroy);
+    std::vector<ComMethod> compiler;
+    for (const auto &m : g_effect) {
+        if (!strcmp(m.name, "GetPool"))
+            break;
+        compiler.push_back(m);
+    }
+    compiler.push_back({"SetLiteral", 3, Compiler_SetLiteral});
+    compiler.push_back({"GetLiteral", 3, Compiler_GetLiteral});
+    compiler.push_back({"CompileEffect", 4, Compiler_CompileEffect});
+    compiler.push_back({"CompileShader", 7, Compiler_CompileShader});
+    com_define(IF_D3DXEFFECTCOMPILER, "d3dx9_40.dll", "ID3DXEffectCompiler", compiler.data(),
+               compiler.size());
+    com_bind(IF_D3DXEFFECTCOMPILER, K_D3DXEFFECTCOMPILER);
+    com_set_destructor(K_D3DXEFFECTCOMPILER, fx_destroy);
+    static const uint8_t compiler_iid[] = {0x49, 0xa9, 0xb8, 0x51, 0x31, 0x1a, 0xe6, 0x47,
+                                           0xbe, 0xa0, 0x4b, 0x30, 0xdb, 0x53, 0xf1, 0xe0};
+    com_register_iid(IF_D3DXEFFECTCOMPILER, compiler_iid);
     imports_register(g_d3dx9_exports, std::size(g_d3dx9_exports));
 }

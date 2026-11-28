@@ -76,7 +76,11 @@ void com_reset() {
         g_vtable[d.iface] = build_vtable(d);
 }
 
+void (*g_com_new_hook)() = nullptr;
+
 ComObj *com_new(ComKind kind) {
+    if (g_com_new_hook)
+        g_com_new_hook();
     objects().emplace_back();
     ComObj &o = objects().back();
     o.id = (uint32_t)objects().size(); // ids are 1-based; 0 means none

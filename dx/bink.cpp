@@ -80,6 +80,7 @@ struct BinkPlayer {
     size_t pending_pos = 0;
     int video_index = -1, audio_index = -1;
     int32_t channel = -1;
+    int32_t volume = 0; // DirectSound millibels, retained until streaming starts
     AVRational fps{};
     uint32_t t0 = 0, paused_at = 0, count = 0, current = 1;
     bool paused = false;
@@ -373,8 +374,9 @@ void BinkOpen(X86 *c) {
     p->count = (uint32_t)count;
     p->t0 = host_millis();
     write_frame_count(rec, *p);
-    LOGW("bink: open \"%s\" -> %dx%d, %u frames, %d/%d fps, record %08x", guest.c_str(),
-         p->video->width, p->video->height, p->count, p->fps.num, p->fps.den, rec);
+    LOGW("bink: open \"%s\" at offset %lld -> %dx%d, %u frames, %d/%d fps, record %08x",
+         guest.c_str(), (long long)p->file_start, p->video->width, p->video->height, p->count,
+         p->fps.num, p->fps.den, rec);
     g_players.emplace(rec, std::move(p));
     set_eax(c, rec);
 }
@@ -406,6 +408,7 @@ void service_audio(uint32_t rec, BinkPlayer &p) {
                 play.sample_rate = p.audio->sample_rate;
                 play.channels = p.audio->ch_layout.nb_channels;
                 play.bits = 16;
+                play.volume = p.volume;
                 host_audio_play(&play);
                 p.audio_started = host_audio_stream(p.channel) >= 0;
             }
@@ -576,6 +579,18 @@ void BinkService(X86 *c) {
         service_audio(rec, *p);
 }
 
+// A decoded frame may be skipped when the following frame is already due.
+void BinkShouldSkip(X86 *c) {
+    BinkPlayer *p = player_for(arg(c, 0));
+    uint32_t skip = 0;
+    if (p && !p->paused && !p->failed && !host_close_requested()) {
+        int64_t next_due =
+            av_rescale_rnd((int64_t)p->current * 1000, p->fps.den, p->fps.num, AV_ROUND_DOWN);
+        skip = (uint32_t)(host_millis() - p->t0) >= (uint64_t)next_due;
+    }
+    set_eax(c, skip);
+}
+
 // Validate the entire destination rectangle before writing any row, using
 // wide arithmetic so a guest offset or pitch cannot wrap into valid memory.
 void BinkCopyToBuffer(X86 *c) {
@@ -664,10 +679,30 @@ void BinkWait(X86 *c) {
 void BinkService(X86 *c) {
     ret0(c);
 }
+void BinkShouldSkip(X86 *c) {
+    ret0(c);
+}
 void BinkCopyToBuffer(X86 *c) {
     ret0(c);
 }
 #endif
+
+// Bink uses linear volume with 32768 at unity; the host mixer uses
+// DirectSound millibels. This decoder currently opens the first audio track.
+void BinkSetVolume(X86 *c) {
+#ifdef RECOMP_HAVE_FFMPEG
+    BinkPlayer *p = player_for(arg(c, 0));
+    if (p && arg(c, 1) == 0) {
+        int32_t level = std::clamp((int32_t)arg(c, 2), 0, 32768);
+        p->volume = level ? std::clamp((int32_t)std::lround(2000.0 * std::log10(level / 32768.0)),
+                                       -10000, 0)
+                          : -10000;
+        if (p->audio_started)
+            host_audio_set_volume(p->channel, p->volume);
+    }
+#endif
+    set_eax(c, 0); // void API
+}
 
 void BinkDDSurfaceType(X86 *c) {
     ComObj *s = com_this_arg(c);
@@ -701,15 +736,22 @@ const ImportShim g_video_shims[] = {
     BINK(Open, 8, BinkOpen),
     BINK(OpenMiles, 4, ret0),
     BINK(SetSoundSystem, 8, ret1),
+    BINK(SetVolume, 12, BinkSetVolume),
     BINK(DDSurfaceType, 4, BinkDDSurfaceType),
     BINK(DoFrame, 4, BinkDoFrame),
     BINK(NextFrame, 4, BinkNextFrame),
     BINK(Wait, 4, BinkWait),
+    BINK(ShouldSkip, 4, BinkShouldSkip),
     BINK(CopyToBuffer, 28, BinkCopyToBuffer),
     BINK(Service, 4, BinkService),
     BINK(GetError, 0, BinkGetError),
     BINK(Close, 4, BinkClose),
     BINK(BufferClose, 4, ret0),
+    // Tracks and mix bins choose among surround channels; the host plays one
+    // decoded track. Audio-only files decode as usual with video left on.
+    BINK(SetSoundTrack, 8, ret0),
+    BINK(SetMixBinVolumes, 20, ret0),
+    BINK(SetVideoOnOff, 8, ret0),
     SMACK(Open, 12, ret0),
     SMACK(SoundUseMSS, 4, ret0),
     SMACK(DoFrame, 4, ret0),

@@ -61,6 +61,9 @@ int operand_count(uint32_t op, uint32_t major, uint32_t minor, bool pixel) {
         return (pixel && major == 1 && minor == 4) ? 2 : 1;
     case OP_TEXKILL:
         return 1;
+    case OP_DSX:
+    case OP_DSY:
+        return pixel ? 2 : -1;
     case OP_TEX:
         if (major >= 2)
             return 3;

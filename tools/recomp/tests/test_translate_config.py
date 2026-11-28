@@ -83,5 +83,82 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(out, ["c->r[0] = ((uint32_t)recomp_visual_animation_tick(rd32(0x1234u)));"])
 
 
+class GameConfigTests(unittest.TestCase):
+    def test_parallel_entries_default_empty_and_reach_the_header(self):
+        spec = importlib.util.spec_from_file_location("gen_game_config",
+                                                      ROOT / "tools/gen_game_config.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        cfg = game_config.load(ROOT / "games/stub")
+        self.assertEqual(cfg["game"]["parallel_entries"], [])
+        self.assertNotIn("RECOMP_PARALLEL_ENTRIES", gen.render_header(cfg))
+        cfg["game"]["parallel_entries"] = [0x009683B0, 0x401000]
+        self.assertIn('#define RECOMP_PARALLEL_ENTRIES "009683b0,00401000"',
+                      gen.render_header(cfg))
+
+    def test_threading_defaults_to_cooperative(self):
+        spec = importlib.util.spec_from_file_location("gen_game_config",
+                                                      ROOT / "tools/gen_game_config.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        cfg = game_config.load(ROOT / "games/stub")
+        self.assertEqual(cfg["game"]["threading"], "cooperative")
+        self.assertIn("#define RECOMP_THREADING_PARALLEL 0", gen.render_header(cfg))
+        cfg["game"]["threading"] = "parallel"
+        self.assertIn("#define RECOMP_THREADING_PARALLEL 1", gen.render_header(cfg))
+
+    def test_main_sleep1_us(self):
+        spec = importlib.util.spec_from_file_location("gen_game_config",
+                                                      ROOT / "tools/gen_game_config.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        cfg = game_config.load(ROOT / "games/stub")
+        self.assertEqual(cfg["game"]["main_sleep1_us"], 0)
+        self.assertIn("#define RECOMP_MAIN_SLEEP1_US 0u", gen.render_header(cfg))
+        cfg["game"]["main_sleep1_us"] = 100
+        self.assertIn("#define RECOMP_MAIN_SLEEP1_US 100u", gen.render_header(cfg))
+        self.assertIn("#define RECOMP_D3D9_DEFERRED 0", gen.render_header(cfg))
+        cfg["game"]["d3d9_deferred"] = True
+        self.assertIn("#define RECOMP_D3D9_DEFERRED 1", gen.render_header(cfg))
+
+    def test_guest_size_stops_below_the_runtime_tokens(self):
+        cfg = {"game": {"guest_size": 0xf0001000}}
+        with self.assertRaises(ValueError):
+            game_config.load_aux_modules(cfg, ROOT, "test")
+
+    def test_import_stubs(self):
+        spec = importlib.util.spec_from_file_location("gen_game_config",
+                                                      ROOT / "tools/gen_game_config.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        cfg = game_config.load(ROOT / "games/stub")
+        self.assertIn("#define RECOMP_STUB_IMPORTS {{0, 0, 0}}", gen.render_header(cfg))
+        cfg["imports"] = {"stubs": {"a.dll": {"f": 2}}}
+        self.assertIn('#define RECOMP_STUB_IMPORTS {{"a.dll", "f", 2}}', gen.render_header(cfg))
+
+    def test_sse_modules(self):
+        spec = importlib.util.spec_from_file_location("gen_game_config",
+                                                      ROOT / "tools/gen_game_config.py")
+        gen = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen)
+        cfg = game_config.load(ROOT / "games/stub")
+        self.assertEqual(cfg["game"]["sse_modules"], [])
+        self.assertIn('#define RECOMP_SSE_MODULES ""', gen.render_header(cfg))
+        cfg["game"]["sse_modules"] = ["granny2.dll"]
+        self.assertIn('#define RECOMP_SSE_MODULES "granny2.dll"', gen.render_header(cfg))
+
+    def test_parallel_entries_must_be_addresses(self):
+        import tempfile
+        stub = (ROOT / "games/stub").resolve()
+        text = (stub / "game.toml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            import shutil
+            shutil.copytree(stub, tmp, dirs_exist_ok=True)
+            bad = text.replace("[game]\n", '[game]\nparallel_entries = ["0x401000"]\n', 1)
+            (Path(tmp) / "game.toml").write_text(bad)
+            with self.assertRaises(ValueError):
+                game_config.load(Path(tmp))
+
+
 if __name__ == "__main__":
     unittest.main()

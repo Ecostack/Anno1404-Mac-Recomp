@@ -180,6 +180,9 @@ void os_thread_exit(void) {
 OsThreadId os_thread_self(void) {
     return GetCurrentThreadId();
 }
+uintptr_t os_thread_word(void) {
+    return (uintptr_t)GetCurrentThreadId();
+}
 OsThreadId os_thread_id_of(const OsThread *t) {
     return t->id;
 }
@@ -304,6 +307,20 @@ const char *os_temp_dir(void) {
     while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/'))
         w[--n] = 0;
     std::string s = narrow(w);
+    strncpy(buf, s.c_str(), sizeof buf - 1);
+    buf[sizeof buf - 1] = 0;
+    return buf;
+}
+
+const char *os_font_dir(int index) {
+    static char buf[MAX_PATH * 3];
+    if (index != 0)
+        return nullptr;
+    wchar_t w[MAX_PATH + 1];
+    UINT n = GetWindowsDirectoryW(w, MAX_PATH + 1);
+    if (!n || n > MAX_PATH)
+        return nullptr;
+    std::string s = narrow(w) + "\\Fonts";
     strncpy(buf, s.c_str(), sizeof buf - 1);
     buf[sizeof buf - 1] = 0;
     return buf;
@@ -578,6 +595,25 @@ int os_setenv(const char *name, const char *value) {
 }
 int os_unsetenv(const char *name) {
     return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+
+int os_random_bytes(void *out, size_t size) {
+    using Random = BOOLEAN(WINAPI *)(PVOID, ULONG);
+    HMODULE module = LoadLibraryW(L"advapi32.dll");
+    if (!module)
+        return -1;
+    auto random = reinterpret_cast<Random>(GetProcAddress(module, "SystemFunction036"));
+    int result = size <= 0xffffffffu && random && random(out, static_cast<ULONG>(size)) ? 0 : -1;
+    FreeLibrary(module);
+    return result;
+}
+
+size_t os_digest(uint32_t algorithm, const void *data, size_t size, uint8_t *out) {
+    (void)algorithm;
+    (void)data;
+    (void)size;
+    (void)out;
+    return 0;
 }
 
 } // extern "C"

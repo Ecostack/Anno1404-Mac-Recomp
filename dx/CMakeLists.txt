@@ -2,14 +2,16 @@ set(POP_DX_SOURCES
   com.cpp dx.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
   d3dx10.cpp dsound.cpp dshow.cpp mp3_source.cpp dinput.cpp dinput_joystick.cpp xinput.cpp qmixer.cpp
   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp bink.cpp video_frame.cpp mf_media.cpp
-  mf.cpp weanetr.cpp d3d9.cpp d3d9_raster.cpp d3d9_shader.cpp d3d9_shadergen.cpp host_d9_default.cpp
-  d3dx9.cpp d3d8.cpp d3d8_program.cpp d3d8_fixed.cpp)
+  mf.cpp weanetr.cpp d3d9.cpp d3d9_queue.cpp d3d9_raster.cpp d3d9_shader.cpp d3d9_shadergen.cpp host_d9_default.cpp
+  d3dx9.cpp d3dx9_math.cpp d3dx9_resources.cpp d3dx9_font.cpp d3dx9_compile.cpp d3d8.cpp d3d8_program.cpp d3d8_fixed.cpp)
 
 add_library(recomp_dx OBJECT ${POP_DX_SOURCES})
 target_link_libraries(recomp_dx PUBLIC recomp_runtime)
 pop_link_video(recomp_dx)
+pop_link_hlsl(recomp_dx)
 target_compile_options(recomp_dx PRIVATE ${POP_WARN_HOST})
 pop_optimize(recomp_dx 2)
+pop_pgo(recomp_dx)
 
 # The same shims with every host callback a strong no-op: a binary linking
 # these can neither draw nor play sound. The parity fixture and the profile
@@ -17,11 +19,21 @@ pop_optimize(recomp_dx 2)
 add_library(recomp_dx_null OBJECT ${POP_DX_SOURCES})
 target_link_libraries(recomp_dx_null PUBLIC recomp_runtime)
 pop_link_video(recomp_dx_null)
+pop_link_hlsl(recomp_dx_null)
 target_compile_definitions(recomp_dx_null PUBLIC RECOMP_NULL_HOST)
 target_compile_options(recomp_dx_null PRIVATE ${POP_WARN_HOST})
 pop_optimize(recomp_dx_null 1)
 
 if(NOT IOS AND NOT ANDROID)
+add_executable(d3dx9_tests tests/d3dx9_tests.cpp
+  ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
+target_link_libraries(d3dx9_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+target_compile_options(d3dx9_tests PRIVATE ${POP_WARN_WERROR})
+pop_optimize(d3dx9_tests 1)
+pop_test_binary(d3dx9_tests)
+add_test(NAME d3dx9_tests COMMAND d3dx9_tests WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(d3dx9_tests PROPERTIES LABELS nogame)
+
 add_executable(d3d8_tests tests/d3d8_tests.cpp
   ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
 target_link_libraries(d3d8_tests PRIVATE recomp_platform recomp_dx recomp_runtime)

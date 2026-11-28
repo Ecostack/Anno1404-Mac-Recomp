@@ -119,6 +119,7 @@ struct Player {
     double pos = 0;    // within the front segment, in its frames
     double played = 0; // frames rendered since play(), at the source rates
     float volume = 1.0f;
+    float pan_left = 1.0f, pan_right = 1.0f;
     bool playing = false;
 };
 
@@ -177,8 +178,8 @@ void render_player(int32_t id, Player &p, float *left, float *right, uint32_t fr
         }
         float l, r;
         sample_at(s, p.pos, &l, &r);
-        left[i] += l * p.volume;
-        right[i] += r * p.volume;
+        left[i] += l * p.volume * p.pan_left;
+        right[i] += r * p.volume * p.pan_right;
         const double step = double(s.rate) / g_render_rate;
         p.pos += step;
         p.played += step;
@@ -467,12 +468,6 @@ std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t
     s->r.assign(frames, 0.0f);
     uint32_t written = host_audio_decode_pcm(ch.pcm.data() + from, to - from, ch.bits, ch.channels,
                                              s->l.data(), s->r.data(), frames);
-    float lg = 1.0f, rg = 1.0f;
-    host_audio_pan_gains(ch.pan_mb, &lg, &rg);
-    for (uint32_t i = 0; i < written; ++i) {
-        s->l[i] *= lg;
-        s->r[i] *= rg;
-    }
     s->l.resize(written);
     s->r.resize(written);
     return written ? s : nullptr;
@@ -532,6 +527,17 @@ Job plan_locked(int32_t id, Channel &ch, uint32_t from) {
             job.head_loops = ch.loop;
     }
     return job;
+}
+
+// Pan is a gain on the live player, so changing it is as cheap as changing the
+// volume however long the sound is. No locks but the render mutex are taken.
+void apply_pan(int32_t id, int32_t pan_mb) {
+    float left = 1.0f, right = 1.0f;
+    host_audio_pan_gains(pan_mb, &left, &right);
+    std::lock_guard<std::mutex> render(g_render_mutex);
+    Player &p = g_players[id];
+    p.pan_left = left;
+    p.pan_right = right;
 }
 
 // The player calls. None of these may run with the data lock held.
@@ -904,12 +910,6 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
             std::vector<float> nl(frames), nr(frames);
             uint32_t written = host_audio_decode_pcm(
                 pcm, accepted, channel->bits, channel->channels, nl.data(), nr.data(), frames);
-            float lg = 1.0f, rg = 1.0f;
-            host_audio_pan_gains(channel->pan_mb, &lg, &rg);
-            for (uint32_t i = 0; i < written; ++i) {
-                nl[i] *= lg;
-                nr[i] *= rg;
-            }
             // Where the samples change is a step, and a step of any size is a
             // click. When the run has landed on top of the play head the old
             // samples there are kept and the new ones fade in over two
@@ -1168,12 +1168,6 @@ extern "C" int32_t host_audio_queue(int32_t id, const void *pcm, uint32_t bytes)
             uint32_t written =
                 host_audio_decode_pcm(pcm, accepted, channel->bits, channel->channels,
                                       buffer->l.data(), buffer->r.data(), frames);
-            float lg = 1.0f, rg = 1.0f;
-            host_audio_pan_gains(channel->pan_mb, &lg, &rg);
-            for (uint32_t i = 0; i < written; ++i) {
-                buffer->l[i] *= lg;
-                buffer->r[i] *= rg;
-            }
             buffer->l.resize(written);
             buffer->r.resize(written);
             buffer->completion = 2;
@@ -1473,6 +1467,8 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
     trace("play    ch %d  %u Hz %d ch %d bit  %u bytes from %u%s  peak %.3f", p->channel,
           (unsigned)(p->sample_rate ? p->sample_rate : 22050), p->channels == 2 ? 2 : 1,
           p->bits == 8 ? 8 : 16, p->bytes, p->start_offset, p->loop ? "  looping" : "", peak);
+    if (!g_ops)
+        apply_pan(p->channel, p->pan);
     perform(job);
 }
 
@@ -1566,25 +1562,34 @@ template <class Apply> static void reschedule_from_current(int32_t id, Apply app
 
 extern "C" void host_audio_set_pan(int32_t id, int32_t pan) {
     std::lock_guard<std::mutex> api(g_api_mutex);
-    reschedule_from_current(id, [pan](Channel &ch) {
-        const bool changed = ch.pan_mb != pan;
-        ch.pan_mb = pan;
-        if (!changed)
-            ch.playing = false; // nothing to redo
-    });
+    {
+        DataLock held;
+        Channel *channel = channel_for(id, true);
+        if (!channel)
+            return;
+        channel->pan_mb = pan;
+    }
+    audio_check_unlocked("setting a player's pan");
+    if (!g_ops)
+        apply_pan(id, pan);
 }
 
 extern "C" void host_audio_set_frequency(int32_t id, uint32_t hz) {
     std::lock_guard<std::mutex> api(g_api_mutex);
-    reschedule_from_current(id, [hz](Channel &ch) {
+    uint32_t rate = 0;
+    {
+        DataLock held;
+        Channel *channel = channel_for(id, true);
+        if (!channel)
+            return;
         // DSBFREQUENCY_ORIGINAL: go back to the rate the buffer was created
         // with, and stop overriding it.
-        ch.rate_overridden = hz != 0;
-        uint32_t rate = hz ? hz : ch.base_rate;
-        if (rate == ch.rate)
-            ch.playing = false; // nothing to redo
-        ch.rate = rate;
-    });
+        channel->rate_overridden = hz != 0;
+        rate = hz ? hz : channel->base_rate;
+        if (rate == channel->rate)
+            return; // nothing to redo, and the voice plays on
+    }
+    reschedule_from_current(id, [rate](Channel &ch) { ch.rate = rate; });
 }
 
 // The play cursor, and whether the channel is still going. The player's own

@@ -116,36 +116,73 @@ void decode_dxt(const uint8_t *src, uint32_t w, uint32_t h, uint32_t fmt,
         }
 }
 
-const Decoded *texture_rgba(uint32_t texture_id) {
-    uint32_t level0 = d9_texture_level0(texture_id);
-    D9SurfaceInfo s;
-    if (!level0 || !d9_surface_info(level0, &s) || !s.data || !s.width || !s.height)
-        return nullptr;
-    auto it = decoded().find(level0);
-    if (it != decoded().end())
-        return &it->second;
-    Decoded d;
-    d.width = s.width;
-    d.height = s.height;
-    d.rgba.assign((size_t)s.width * s.height * 4, 255);
+// The same bounded format decoder serves CPU texture sampling and D3DX
+// image conversion; an unknown format never becomes a successful white image.
+static bool decode_image(const D9SurfaceInfo &s, std::vector<uint8_t> &out) {
+    if (!s.data || !s.width || !s.height || s.width > 16384 || s.height > 16384)
+        return false;
+    uint32_t bytes = 0;
+    switch (s.format) {
+    case 20:
+        bytes = 3;
+        break;
+    case 21:
+    case 22:
+    case 32:
+    case 33:
+        bytes = 4;
+        break;
+    case 23:
+    case 24:
+    case 25:
+    case 26:
+    case 51:
+        bytes = 2;
+        break;
+    case 28:
+    case 50:
+        bytes = 1;
+        break;
+    case FMT_DXT1:
+    case FMT_DXT3:
+    case FMT_DXT5:
+        break;
+    default:
+        return false;
+    }
+    if (bytes && s.pitch < size_t(s.width) * bytes)
+        return false;
+    out.assign((size_t)s.width * s.height * 4, 255);
     const uint8_t *src = s.data;
     // A surface too small for what it claims to hold is not read past its end.
     if (s.format == FMT_DXT1 || s.format == FMT_DXT3 || s.format == FMT_DXT5) {
         size_t need =
             ((s.width + 3) / 4) * ((s.height + 3) / 4) * (s.format == FMT_DXT1 ? 8u : 16u);
         if (s.size < need)
-            return nullptr;
+            return false;
     } else if (s.size < (size_t)s.pitch * s.height) {
-        return nullptr;
+        return false;
     }
     if (s.format == FMT_DXT1 || s.format == FMT_DXT3 || s.format == FMT_DXT5) {
-        decode_dxt(src, s.width, s.height, s.format, d.rgba);
+        decode_dxt(src, s.width, s.height, s.format, out);
     } else {
         for (uint32_t y = 0; y < s.height; ++y) {
             const uint8_t *row = src + (size_t)y * s.pitch;
             for (uint32_t x = 0; x < s.width; ++x) {
-                uint8_t *o = &d.rgba[((size_t)y * s.width + x) * 4];
+                uint8_t *o = &out[((size_t)y * s.width + x) * 4];
                 switch (s.format) {
+                case 20:
+                    o[0] = row[3 * x + 2];
+                    o[1] = row[3 * x + 1];
+                    o[2] = row[3 * x];
+                    break;
+                case 32:
+                case 33:
+                    o[0] = row[4 * x];
+                    o[1] = row[4 * x + 1];
+                    o[2] = row[4 * x + 2];
+                    o[3] = s.format == 32 ? row[4 * x + 3] : 255;
+                    break;
                 case 21:
                 case 22: // A8R8G8B8, X8R8G8B8
                     o[0] = row[4 * x + 2];
@@ -190,6 +227,21 @@ const Decoded *texture_rgba(uint32_t texture_id) {
             }
         }
     }
+    return true;
+}
+const Decoded *texture_rgba(uint32_t texture_id) {
+    uint32_t level0 = d9_texture_level0(texture_id);
+    D9SurfaceInfo s;
+    if (!level0 || !d9_surface_info(level0, &s))
+        return nullptr;
+    auto it = decoded().find(level0);
+    if (it != decoded().end())
+        return &it->second;
+    Decoded d;
+    d.width = s.width;
+    d.height = s.height;
+    if (!decode_image(s, d.rgba))
+        return nullptr;
     return &(decoded()[level0] = std::move(d));
 }
 
@@ -449,6 +501,13 @@ struct Machine {
                     o[k] = d;
                 break;
             }
+            case OP_DSX:
+            case OP_DSY:
+                // One pixel at a time has no neighbour to difference against:
+                // a flat derivative, as a uniform input would give.
+                for (int k = 0; k < 4; ++k)
+                    o[k] = 0.0f;
+                break;
             case OP_DP2ADD: {
                 V4 a = read(s[0]), b = read(s[1]), c = read(s[2]);
                 float d = a[0] * b[0] + a[1] * b[1] + c[0];
@@ -769,6 +828,10 @@ float blend_factor(uint32_t mode, const V4 &src, const float dst[4], int k) {
 }
 
 } // namespace
+
+bool d9_decode_image(const D9SurfaceInfo &surface, std::vector<uint8_t> &rgba) {
+    return decode_image(surface, rgba);
+}
 
 void d9_raster_invalidate(uint32_t surface_id) {
     decoded().erase(surface_id);

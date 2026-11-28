@@ -314,6 +314,16 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 50u", header)
             self.assertIn('#define RECOMP_REQUIRED_DIRS {"data", "levels", 0}', header)
             self.assertIn('#define RECOMP_BUNDLE_EXCLUDE {"*.dll", "app", 0}', header)
+            self.assertIn("#define RECOMP_PROFILE_SEED {{0, 0}}", header)
+            self.assertIn("#define RECOMP_PROFILE_NAME ", header)
+            self.assertIn("#define RECOMP_DISPLAY_MODES {{0, 0}}", header)
+            (game / "game.toml").write_text(base + '\n[profile.seed]\n"Temp/" = ""\n"a/b.ini" = "<x y=\\"1\\">\\n"\n')
+            header = gen_game_config.render_header(game_config.load(game))
+            self.assertIn('#define RECOMP_PROFILE_SEED {{"Temp/", ""}, {"a/b.ini", "<x y=\\"1\\">\\n"}, {0, 0}}',
+                          header)
+            (game / "game.toml").write_text(base + '\n[profile.seed]\n"a.ini" = 1\n')
+            with self.assertRaises(ValueError):
+                game_config.load(game)
             for bad in ('min_free_mb = -1', 'gog_ids = "123"', 'title = 5'):
                 (game / "game.toml").write_text(base + "\n[launcher]\n" + bad + "\n")
                 with self.assertRaises(ValueError):

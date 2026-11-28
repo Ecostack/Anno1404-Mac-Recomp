@@ -47,6 +47,7 @@ int32_t g_clip[4] = {0, 0, 0, 0};
 bool g_clipped = false;
 bool (*g_message_waiter)() = nullptr;
 void (*g_window_shown)(uint32_t) = nullptr;
+void (*g_window_activate)(uint32_t) = nullptr;
 uint8_t g_key_state[256] = {0};
 
 // WS_VISIBLE: a window created with it is shown as part of creation.
@@ -169,6 +170,13 @@ void host_set_message_waiter(bool (*fn)()) {
 }
 void host_set_window_shown_callback(void (*fn)(uint32_t)) {
     g_window_shown = fn;
+}
+void host_set_window_activation_callback(void (*fn)(uint32_t)) {
+    g_window_activate = fn;
+}
+void host_request_window_activation(uint32_t hwnd) {
+    if (find_window(hwnd) && g_window_activate)
+        g_window_activate(hwnd);
 }
 bool host_messages_pending() {
     return !queue().empty();
@@ -1439,12 +1447,12 @@ void u_MessageBoxW(X86 *c) {
     set_eax(c, answer);
 }
 
-// wvsprintfA: the Win32 subset (%s %c %d %i %u %x %X %% with width/precision
-// and the l/h size prefixes). `va` points at the guest argument array.
-void u_wvsprintfA(X86 *c) {
-    uint32_t out = arg(c, 0);
-    std::string fmt = gm_str(arg(c, 1), 4096);
-    uint32_t va = arg(c, 2);
+} // namespace user32
+
+// The wsprintf subset (%s %c %d %i %u %x %X %% with width/precision and the
+// l/h size prefixes). `va` points at the guest argument array. The wide form
+// reads %s and %c as wide and %S/%C as narrow; the ANSI form the reverse.
+std::string wsprintf_format(const std::string &fmt, uint32_t va, bool wide) {
     std::string res;
     size_t i = 0;
     while (i < fmt.size()) {
@@ -1477,16 +1485,32 @@ void u_wvsprintfA(X86 *c) {
         va += 4;
         char buf[512];
         switch (conv) {
-        case 's': {
-            std::string s = gm_str(v, 1024);
+        case 's':
+        case 'S': {
+            std::string s = (conv == 's') == wide ? gm_wstr(v, 1024) : gm_str(v, 1024);
             spec.push_back('s');
             snprintf(buf, sizeof buf, spec.c_str(), s.c_str());
             break;
         }
         case 'c':
-            spec.push_back('c');
-            snprintf(buf, sizeof buf, spec.c_str(), (int)(v & 0xff));
+        case 'C': {
+            uint32_t ch = (conv == 'c') == wide ? v & 0xffff : v & 0xff;
+            if (ch < 0x80) {
+                spec.push_back('c');
+                snprintf(buf, sizeof buf, spec.c_str(), (int)ch);
+            } else {
+                // Narrow text stays in its code page; wide text is UTF-8 here.
+                if (!wide)
+                    snprintf(buf, sizeof buf, "%c", (char)ch);
+                else if (ch < 0x800)
+                    snprintf(buf, sizeof buf, "%c%c", (char)(0xc0 | ch >> 6),
+                             (char)(0x80 | (ch & 0x3f)));
+                else
+                    snprintf(buf, sizeof buf, "%c%c%c", (char)(0xe0 | ch >> 12),
+                             (char)(0x80 | ((ch >> 6) & 0x3f)), (char)(0x80 | (ch & 0x3f)));
+            }
             break;
+        }
         case 'd':
         case 'i':
             spec.push_back('d');
@@ -1511,9 +1535,26 @@ void u_wvsprintfA(X86 *c) {
         }
         res += buf;
     }
+    return res;
+}
+
+namespace user32 {
+
+void u_wvsprintfA(X86 *c) {
+    uint32_t out = arg(c, 0);
+    std::string res = wsprintf_format(gm_str(arg(c, 1), 4096), arg(c, 2), false);
     if (out)
         memcpy(g_mem + out, res.c_str(), res.size() + 1);
     set_eax(c, (uint32_t)res.size());
+}
+
+// wsprintfW(out, fmt, ...) is cdecl: the arguments follow the format on the
+// guest stack. The buffer is at most 1024 characters, as on Windows.
+void u_wsprintfW(X86 *c) {
+    uint32_t out = arg(c, 0);
+    std::string res = wsprintf_format(gm_wstr(arg(c, 1), 1024), c->r[R_ESP] + 12, true);
+    uint32_t n = out ? gm_put_wstr(out, res, 1024) : 0;
+    set_eax(c, n);
 }
 
 } // namespace user32
@@ -1713,7 +1754,27 @@ void u_MapVirtualKeyA(X86 *c) {
     set_eax(c, map_virtual_key(arg(c, 0), arg(c, 1)));
 }
 
+// These optional services are not modeled. Preserve their real ABI and report
+// failure so applications may take their normal fallback paths.
+static void u_Unavailable(X86 *c) {
+    set_last_error(120);
+    set_eax(c, 0);
+}
+
+// With no loaded accelerator table, no message is consumed. A nonzero
+// table is unsupported; let the caller dispatch its original message.
+static void u_TranslateAccelerator(X86 *c) {
+    if (arg(c, 1))
+        set_last_error(120);
+    set_eax(c, 0);
+}
+
 const ImportShim g_user32_shims[] = {
+    {"USER32.dll", "AttachThreadInput", 3, u_Unavailable},
+    {"USER32.dll", "LoadAcceleratorsA", 2, u_Unavailable},
+    {"USER32.dll", "LoadAcceleratorsW", 2, u_Unavailable},
+    {"USER32.dll", "TranslateAcceleratorA", 3, u_TranslateAccelerator},
+    {"USER32.dll", "TranslateAcceleratorW", 3, u_TranslateAccelerator},
     {"USER32.dll", "RegisterClassA", 1, u_RegisterClassA},
     {"USER32.dll", "UnregisterClassA", 2, u_UnregisterClassA},
     {"USER32.dll", "CreateWindowExA", 12, u_CreateWindowExA},
@@ -1769,6 +1830,7 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "MessageBoxA", 4, u_MessageBoxA},
     {"USER32.dll", "MessageBoxW", 4, u_MessageBoxW},
     {"USER32.dll", "wvsprintfA", 3, u_wvsprintfA},
+    {"USER32.dll", "wsprintfW", ARGC_CDECL, u_wsprintfW},
     // Not imported by D3DPopTB.exe, but registered so GetProcAddress and the
     // host layer can reach them.
     {"USER32.dll", "SendMessageA", 4, u_SendMessageA},

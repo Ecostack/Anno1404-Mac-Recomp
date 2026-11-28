@@ -1,0 +1,131 @@
+diff --git a/libs/vkd3d-shader/fx.c b/libs/vkd3d-shader/fx.c
+--- a/libs/vkd3d-shader/fx.c
++++ b/libs/vkd3d-shader/fx.c
+@@ -714,6 +714,20 @@ static const struct rhs_named_value fx_2_stencilcaps_values[] =
+     { NULL }
+ };
+ 
++/* D3DSTENCILOP: the operation a stencil test applies, not the caps bits. */
++static const struct rhs_named_value fx_2_stencilop_values[] =
++{
++    { "KEEP", 1 },
++    { "ZERO", 2 },
++    { "REPLACE", 3 },
++    { "INCRSAT", 4 },
++    { "DECRSAT", 5 },
++    { "INVERT", 6 },
++    { "INCR", 7 },
++    { "DECR", 8 },
++    { NULL }
++};
++
+ static const struct rhs_named_value fx_2_wrap_values[] =
+ {
+     { "COORD_0", 0x1 },
+@@ -914,9 +928,9 @@ static const struct fx_state fx_2_pass_states[] =
+     { "FogDensity",       HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_FLOAT, 1, 1, 20 },
+     { "RangeFogEnable",   HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 21 },
+     { "StencilEnable",    HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 22 },
+-    { "StencilFail",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 23, fx_2_stencilcaps_values },
+-    { "StencilZFail",     HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 24, fx_2_stencilcaps_values },
+-    { "StencilPass",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 25, fx_2_stencilcaps_values },
++    { "StencilFail",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 23, fx_2_stencilop_values },
++    { "StencilZFail",     HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 24, fx_2_stencilop_values },
++    { "StencilPass",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 25, fx_2_stencilop_values },
+     { "StencilFunc",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 26, fx_2_cmpfunc_values },
+     { "StencilRef",       HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 27 },
+     { "StencilMask",      HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 28 },
+@@ -984,9 +998,9 @@ static const struct fx_state fx_2_pass_states[] =
+     { "AdaptiveTess_W",            HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_FLOAT, 1, 1, 86 },
+     { "EnableAdaptiveTessellation",HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 87 },
+     { "TwoSidedStencilMode",       HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 88 },
+-    { "StencilFail",               HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 89, fx_2_stencilcaps_values },
+-    { "StencilZFail",              HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 90, fx_2_stencilcaps_values },
+-    { "StencilPass",               HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 91, fx_2_stencilcaps_values },
++    { "StencilFail",               HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 89, fx_2_stencilop_values },
++    { "StencilZFail",              HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 90, fx_2_stencilop_values },
++    { "StencilPass",               HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 91, fx_2_stencilop_values },
+     { "StencilFunc",               HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 92, fx_2_cmpfunc_values },
+ 
+     { "ColorWriteEnable1",        HLSL_CLASS_PASS, HLSL_CLASS_SCALAR, FX_UINT,  1, 1, 93, fx_2_colorwriteenable_values },
+@@ -1853,11 +1867,18 @@ static uint32_t write_fx_2_default_value(struct hlsl_type *value_type, struct hl
+     uint32_t offset = buffer->size;
+     unsigned int comp_count;
+ 
+-    if (!value)
+-        return 0;
+-
+     comp_count = hlsl_type_component_count(type);
+ 
++    /* A parameter without an initializer has a zero value block, as fxc
++     * writes it: offset 0 would point readers at whatever the unstructured
++     * data starts with. */
++    if (!value)
++    {
++        for (i = 0; i < elements_count * comp_count; ++i)
++            put_u32(buffer, 0);
++        return offset;
++    }
++
+     for (i = 0; i < elements_count; ++i)
+     {
+         switch (type->class)
+diff --git a/libs/vkd3d-shader/hlsl_constant_ops.c b/libs/vkd3d-shader/hlsl_constant_ops.c
+--- a/libs/vkd3d-shader/hlsl_constant_ops.c
++++ b/libs/vkd3d-shader/hlsl_constant_ops.c
+@@ -446,6 +446,10 @@ static bool fold_fract(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst,
+     return true;
+ }
+ 
++/* Shader model 2/3: a constant fold that produces an infinity or a NaN is
++ * reported as a warning, as fxc's X4008 is, not an error. pow(x, y) lowers to
++ * exp2(y * log2(x)), so pow(0, 2) passes through log2(0) = -inf to a finite
++ * 0, and effects fold divisions in code their constants make unreachable. */
+ static bool fold_log2(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, const struct hlsl_type *dst_type,
+         const struct hlsl_ir_constant *src, const struct vkd3d_shader_location *loc)
+ {
+@@ -468,7 +472,7 @@ static bool fold_log2(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, con
+                 dst->u[k].f = log2f(src->value.u[k].f);
+                 if (ctx->profile->major_version < 4 && !isfinite(dst->u[k].f))
+                 {
+-                    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_NON_FINITE_RESULT,
++                    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_NON_FINITE_RESULT,
+                             "Infinities and NaNs are not allowed by the shader model.");
+                 }
+                 break;
+@@ -572,7 +576,7 @@ static bool fold_rcp(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, cons
+                 dst->u[k].f = 1.0f / src->value.u[k].f;
+                 if (ctx->profile->major_version < 4 && !isfinite(dst->u[k].f))
+                 {
+-                    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_DIVISION_BY_ZERO,
++                    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_DIVISION_BY_ZERO,
+                             "Infinities and NaNs are not allowed by the shader model.");
+                 }
+                 break;
+@@ -663,7 +667,7 @@ static bool fold_rsq(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, cons
+                 dst->u[k].f = 1.0f / sqrtf(src->value.u[k].f);
+                 if (ctx->profile->major_version < 4 && !isfinite(dst->u[k].f))
+                 {
+-                    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_NON_FINITE_RESULT,
++                    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_NON_FINITE_RESULT,
+                             "Infinities and NaNs are not allowed by the shader model.");
+                 }
+                 break;
+@@ -755,7 +759,7 @@ static bool fold_sqrt(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, con
+                 dst->u[k].f = sqrtf(src->value.u[k].f);
+                 if (ctx->profile->major_version < 4 && !isfinite(dst->u[k].f))
+                 {
+-                    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_NON_FINITE_RESULT,
++                    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_NON_FINITE_RESULT,
+                             "Infinities and NaNs are not allowed by the shader model.");
+                 }
+                 break;
+@@ -981,7 +985,7 @@ static bool fold_div(struct hlsl_ctx *ctx, struct hlsl_constant_value *dst, cons
+                 dst->u[k].f = src1->value.u[k].f / src2->value.u[k].f;
+                 if (ctx->profile->major_version < 4 && !isfinite(dst->u[k].f))
+                 {
+-                    hlsl_error(ctx, loc, VKD3D_SHADER_ERROR_HLSL_DIVISION_BY_ZERO,
++                    hlsl_warning(ctx, loc, VKD3D_SHADER_WARNING_HLSL_DIVISION_BY_ZERO,
+                             "Infinities and NaNs are not allowed by the shader model.");
+                 }
+                 break;

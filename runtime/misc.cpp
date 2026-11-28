@@ -3,6 +3,7 @@
 // clock, multimedia timers and mmio file access). MIDI and aux output are
 // logging-only here; real audio belongs to the audio task.
 #include "imports.h"
+#include "kernel32_internal.h"
 #include "game_config.h"
 #include "layout.h"
 #include "memory.h"
@@ -10,6 +11,8 @@
 #include "loader.h"
 #include "resources.h"
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,12 +41,28 @@ uint64_t now_us() {
 }
 } // namespace
 
+// The last reading, so a thread without the baton can extrapolate from it
+// (host_millis_free) instead of running the host's time source, which ticks
+// the host when the millisecond changes.
+static uint64_t g_last_millis_pair = 0; // millis << 32 | low 32 bits of now_us()/1000
 uint32_t host_millis() {
-    if (g_time_source)
-        return g_time_source();
-    if (!g_epoch_us)
-        g_epoch_us = now_us();
-    return (uint32_t)((now_us() - g_epoch_us) / 1000ull);
+    uint32_t ms;
+    if (g_time_source) {
+        ms = g_time_source();
+    } else {
+        if (!g_epoch_us)
+            g_epoch_us = now_us();
+        ms = (uint32_t)((now_us() - g_epoch_us) / 1000ull);
+    }
+    __atomic_store_n(&g_last_millis_pair, ((uint64_t)ms << 32) | (uint32_t)(now_us() / 1000ull),
+                     __ATOMIC_RELAXED);
+    return ms;
+}
+uint32_t host_millis_free() {
+    const uint64_t pair = __atomic_load_n(&g_last_millis_pair, __ATOMIC_RELAXED);
+    if (!pair)
+        return 0;
+    return (uint32_t)(pair >> 32) + ((uint32_t)(now_us() / 1000ull) - (uint32_t)pair);
 }
 void host_set_time_source(uint32_t (*fn)()) {
     g_time_source = fn;
@@ -931,11 +950,16 @@ void g_GetSystemPaletteEntries(X86 *c) {
 // in the HRESULT form, and CSIDL_FLAG_CREATE (0x8000) asks for one to exist.
 void s_SHGetFolderPathA(X86 *c) {
     uint32_t csidl = arg(c, 1), buf = arg(c, 4);
-    if (!buf) {
+    if (!buf || !gm_valid(buf, 260)) {
         set_eax(c, 0x80070057u); // E_INVALIDARG
         return;
     }
     std::string guest = shell_folder_guest_path(csidl, (csidl & 0x8000u) != 0);
+    if (guest.empty()) {
+        wr8(buf, 0);
+        set_eax(c, 0x80070057u);
+        return;
+    }
     gm_put_str(buf, guest.c_str(), 260);
     set_eax(c, 0); // S_OK
 }
@@ -1036,7 +1060,18 @@ void i_ImmSetCompositionWindow(X86 *c) {
 // -------------------------------------------------------------------------
 void w_WSAStartup(X86 *c) {
     uint32_t version = arg(c, 0), pdata = arg(c, 1);
-    if (pdata) {
+    if (!pdata || !gm_valid(pdata, 400)) {
+        set_eax(c, 10014); // WSAEFAULT
+        return;
+    }
+    uint32_t major = version & 0xff, minor = (version >> 8) & 0xff;
+    if (!major) {
+        set_eax(c, 10092); // WSAVERNOTSUPPORTED
+        return;
+    }
+    version = major == 1 ? (minor ? 0x0101 : 0x0001)
+                         : (major > 2 || minor >= 2 ? 0x0202 : 2 | (minor << 8));
+    {
         memset(g_mem + pdata, 0, 400);
         wr16(pdata + 0, (uint16_t)version);
         wr16(pdata + 2, 0x0202);
@@ -1052,14 +1087,179 @@ void w_WSACleanup(X86 *c) {
 }
 void w_gethostname(X86 *c) {
     uint32_t buf = arg(c, 0), len = arg(c, 1);
-    if (buf && len)
-        gm_put_str(buf, RECOMP_GAME_ID, len);
+    if (!buf || len < sizeof(RECOMP_GAME_ID) || !gm_valid(buf, sizeof(RECOMP_GAME_ID))) {
+        set_last_error(10014);
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    gm_put_str(buf, RECOMP_GAME_ID, len);
     set_eax(c, 0);
 }
 void w_gethostbyname(X86 *c) {
-    log_once("gethostbyname", "gethostbyname(\"%s\"): name resolution is not implemented",
-             gm_str(arg(c, 0), 256).c_str());
+    std::string name = gm_str(arg(c, 0), 256);
+    if (os_strcasecmp(name.c_str(), RECOMP_GAME_ID) && os_strcasecmp(name.c_str(), "localhost") &&
+        name != "127.0.0.1") {
+        log_once("gethostbyname", "gethostbyname(\"%s\"): no guest DNS record", name.c_str());
+        set_last_error(11001);
+        set_eax(c, 0);
+        return;
+    }
+    // The runtime has one guest host. Its local name and localhost resolve
+    // to loopback, independently of external adapter/DNS availability.
+    // x86 HOSTENT: name*, aliases**, short family/length, address list**.
+    static uint32_t storage = 0;
+    if (!storage || !heap_owns(storage))
+        storage = heap_alloc(512, true);
+    if (!storage) {
+        set_last_error(10055);
+        set_eax(c, 0);
+        return;
+    }
+    memset(g_mem + storage, 0, 512);
+    wr32(storage, storage + 64);
+    wr32(storage + 4, storage + 24);
+    wr16(storage + 8, 2);
+    wr16(storage + 10, 4);
+    wr32(storage + 12, storage + 32);
+    wr32(storage + 32, storage + 48);
+    wr32(storage + 48, 0x0100007f);
+    gm_put_str(storage + 64, name.c_str(), 448);
+    set_eax(c, storage);
+}
+void w_geterror(X86 *c) {
+    set_eax(c, get_last_error());
+}
+void w_seterror(X86 *c) {
+    set_last_error(arg(c, 0));
     set_eax(c, 0);
+}
+void w_socket_unavailable(X86 *c) {
+    set_last_error(10050);   // WSAENETDOWN: guest sockets are not hosted yet.
+    set_eax(c, 0xffffffffu); // INVALID_SOCKET
+}
+void w_reverse_unavailable(X86 *c) {
+    set_last_error(11001); // WSAHOST_NOT_FOUND
+    set_eax(c, 0);
+}
+void w_fd_isset(X86 *c) {
+    const uint32_t socket = arg(c, 0), set = arg(c, 1);
+    if (!set || !gm_valid(set, 4)) {
+        set_last_error(10014);
+        set_eax(c, 0);
+        return;
+    }
+    const uint32_t count = rd32(set);
+    if (count > (GUEST_SIZE - 4) / 4 || !gm_valid(set, 4 + count * 4)) {
+        set_last_error(10014);
+        set_eax(c, 0);
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        if (rd32(set + 4 + i * 4) == socket) {
+            set_eax(c, 1);
+            return;
+        }
+    set_eax(c, 0);
+}
+// No socket handles are issued while the transport backend is unavailable.
+void w_invalid_socket(X86 *c) {
+    set_last_error(10038);
+    set_eax(c, 0xffffffffu);
+}
+uint32_t swap32(uint32_t v) {
+    return ((v & 255) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | (v >> 24);
+}
+void w_swap32(X86 *c) {
+    set_eax(c, swap32(arg(c, 0)));
+}
+void w_swap16(X86 *c) {
+    uint32_t v = arg(c, 0);
+    set_eax(c, ((v & 255) << 8) | ((v >> 8) & 255));
+}
+void w_inet_addr(X86 *c) {
+    std::string text = gm_str(arg(c, 0), 256);
+    const char *at = text.c_str();
+    uint32_t parts[4]{};
+    unsigned count = 0;
+    while (count < 4) {
+        if (!std::isdigit(static_cast<unsigned char>(*at))) {
+            set_eax(c, 0xffffffffu);
+            return;
+        }
+        char *end = nullptr;
+        errno = 0;
+        unsigned long value = strtoul(at, &end, 0);
+        if (end == at || errno == ERANGE || value > 0xfffffffful) {
+            set_eax(c, 0xffffffffu);
+            return;
+        }
+        parts[count++] = uint32_t(value);
+        at = end;
+        if (*at != '.')
+            break;
+        ++at;
+    }
+    while (*at && std::isspace(static_cast<unsigned char>(*at)))
+        ++at;
+    if (*at || !count) {
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    uint32_t value = parts[count - 1], bits = 8 * (5 - count);
+    if (bits < 32 && uint64_t(value) >= (uint64_t(1) << bits)) {
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    for (unsigned i = 0; i + 1 < count; ++i) {
+        if (parts[i] > 255) {
+            set_eax(c, 0xffffffffu);
+            return;
+        }
+        value |= parts[i] << (24 - 8 * i);
+    }
+    set_eax(c, swap32(value));
+}
+void w_nameinfo(X86 *c) {
+    auto fail = [&](uint32_t e) {
+        set_last_error(e);
+        set_eax(c, e);
+    };
+    uint32_t sa = arg(c, 0), host = arg(c, 2), hcap = arg(c, 3), service = arg(c, 4),
+             scap = arg(c, 5), flags = arg(c, 6);
+    if (!sa || arg(c, 1) < 16 || !gm_valid(sa, 16))
+        return fail(10014);
+    if (rd16(sa) != 2)
+        return fail(10047);
+    if (flags & ~0x1fu || (host && !hcap) || (service && !scap))
+        return fail(10022);
+    const bool loopback = rd32(sa + 4) == 0x0100007f;
+    if ((!host && !service) || (host && (flags & 4) && !(flags & 2) && !loopback))
+        return fail(11001);
+    char address[32], port[16];
+    if (loopback && !(flags & 2))
+        strcpy(address, "localhost");
+    else
+        snprintf(address, sizeof address, "%u.%u.%u.%u", rd8(sa + 4), rd8(sa + 5), rd8(sa + 6),
+                 rd8(sa + 7));
+    snprintf(port, sizeof port, "%u", (rd8(sa + 2) << 8) | rd8(sa + 3));
+    if ((host && (hcap <= strlen(address) || !gm_valid(host, uint32_t(strlen(address) + 1)))) ||
+        (service && (scap <= strlen(port) || !gm_valid(service, uint32_t(strlen(port) + 1)))))
+        return fail(10014);
+    if (host)
+        gm_put_str(host, address, hcap);
+    if (service)
+        gm_put_str(service, port, scap);
+    set_eax(c, 0);
+}
+void w_adapters(X86 *c) {
+    uint32_t size = arg(c, 1);
+    if (!size || !gm_valid(size, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    // Host interfaces are not mapped into the guest network namespace.
+    wr32(size, 0);
+    set_eax(c, 232); // ERROR_NO_DATA
 }
 void w_inet_ntoa(X86 *c) {
     // The returned pointer is reused across calls, as the real inet_ntoa does.
@@ -1138,11 +1338,13 @@ void m_timeGetDevCaps(X86 *c) {
     set_eax(c, 0);
 }
 
+// TIMERR_NOERROR, or TIMERR_NOCANDO (97) for a period out of range or an end
+// without its begin.
 void m_timeBeginPeriod(X86 *c) {
-    set_eax(c, 0);
+    set_eax(c, sched_timer_request(arg(c, 0), true) ? 0 : 97);
 }
 void m_timeEndPeriod(X86 *c) {
-    set_eax(c, 0);
+    set_eax(c, sched_timer_request(arg(c, 0), false) ? 0 : 97);
 }
 
 // mmio: a thin wrapper over the same case-insensitive file layer as CreateFileA.
@@ -1979,6 +2181,41 @@ static void a_GetUserNameA(X86 *c) {
     set_eax(c, 1);
 }
 
+// The virtual machine's NetBIOS name, also independent of the host. Unlike
+// GetUserNameA, success stores the length without NUL and a short buffer
+// fails with ERROR_BUFFER_OVERFLOW and the size including it.
+static void computer_name(X86 *c, bool wide) {
+    constexpr char name[] = "ANNO-PC";
+    const uint32_t unit = wide ? 2 : 1;
+    uint32_t out = arg(c, 0), size = arg(c, 1);
+    set_eax(c, 0);
+    if (!size || !gm_valid(size, 4)) {
+        set_last_error(87);
+        return;
+    }
+    if (rd32(size) < sizeof name) {
+        wr32(size, sizeof name);
+        set_last_error(111);
+        return;
+    }
+    if (!out || !gm_valid(out, sizeof name * unit)) {
+        set_last_error(87);
+        return;
+    }
+    if (wide)
+        gm_put_wstr(out, name, sizeof name);
+    else
+        memcpy(g_mem + out, name, sizeof name);
+    wr32(size, sizeof name - 1);
+    set_eax(c, 1);
+}
+static void k_GetComputerNameA(X86 *c) {
+    computer_name(c, false);
+}
+static void k_GetComputerNameW(X86 *c) {
+    computer_name(c, true);
+}
+
 // No AVIFile codec adapter is installed yet. Report missing codec support at
 // open instead of inventing a successful file interface and corrupting the
 // caller's stack. The game can follow its normal missing-video path.
@@ -2001,6 +2238,8 @@ static void avi_no_sample(X86 *c) {
 const ImportShim g_misc_shims[] = {
     // ADVAPI32
     {"ADVAPI32.dll", "GetUserNameA", 2, a_GetUserNameA},
+    {"KERNEL32.dll", "GetComputerNameA", 2, k_GetComputerNameA},
+    {"KERNEL32.dll", "GetComputerNameW", 2, k_GetComputerNameW},
     {"ADVAPI32.dll", "RegOpenKeyA", 3, a_RegOpenKeyA},
     {"ADVAPI32.dll", "RegOpenKeyExA", 5, a_RegOpenKeyExA},
     {"ADVAPI32.dll", "RegCreateKeyExA", 9, a_RegCreateKeyExA},
@@ -2031,6 +2270,7 @@ const ImportShim g_misc_shims[] = {
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    {"SHELL32.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     // ole32
     {"ole32.dll", "CoInitialize", 1, o_CoInitialize},
     {"ole32.dll", "OleInitialize", 1, o_CoInitialize},
@@ -2050,9 +2290,8 @@ const ImportShim g_misc_shims[] = {
     {"IMM32.dll", "ImmGetCompositionStringA", 4, i_ImmGetCompositionStringA},
     {"IMM32.dll", "ImmGetCandidateListA", 4, i_ImmGetCandidateListA},
     {"IMM32.dll", "ImmSetCompositionWindow", 2, i_ImmSetCompositionWindow},
-    // WSOCK32. D3DPopTB.exe imports these five by ordinal, so each shim is
-    // registered under both the ordinal the IAT uses and the documented name
-    // (which is what GetProcAddress would ask for).
+    // Winsock callers use both ordinal imports and named GetProcAddress lookups.
+    // Keep the aliases identical; unhosted transport operations fail honestly.
     {"WSOCK32.dll", "WSAStartup", 2, w_WSAStartup},
     {"WSOCK32.dll", "ord115", 2, w_WSAStartup},
     {"WSOCK32.dll", "WSACleanup", 0, w_WSACleanup},
@@ -2062,7 +2301,94 @@ const ImportShim g_misc_shims[] = {
     {"WSOCK32.dll", "gethostbyname", 1, w_gethostbyname},
     {"WSOCK32.dll", "ord52", 1, w_gethostbyname},
     {"WSOCK32.dll", "inet_ntoa", 1, w_inet_ntoa},
-    {"WSOCK32.dll", "ord11", 1, w_inet_ntoa},
+    {"WSOCK32.dll", "ord12", 1, w_inet_ntoa},
+    {"WSOCK32.dll", "ord11", 1, w_inet_addr},
+    {"WSOCK32.dll", "inet_addr", 1, w_inet_addr},
+    {"WSOCK32.dll", "ord10", 3, w_invalid_socket},
+    {"WSOCK32.dll", "socket", 3, w_socket_unavailable},
+    {"WSOCK32.dll", "ord23", 3, w_socket_unavailable},
+    // Winsock 2 retains the startup ABI and the original export ordinals.
+    {"WS2_32.dll", "WSAStartup", 2, w_WSAStartup},
+    {"WS2_32.dll", "ord115", 2, w_WSAStartup},
+    {"WS2_32.dll", "gethostname", 2, w_gethostname},
+    {"WS2_32.dll", "ord57", 2, w_gethostname},
+    {"WS2_32.dll", "gethostbyname", 1, w_gethostbyname},
+    {"WS2_32.dll", "ord52", 1, w_gethostbyname},
+    {"WS2_32.dll", "inet_ntoa", 1, w_inet_ntoa},
+    {"WS2_32.dll", "ord12", 1, w_inet_ntoa},
+    {"WS2_32.dll", "inet_addr", 1, w_inet_addr},
+    {"WS2_32.dll", "ord11", 1, w_inet_addr},
+    {"WS2_32.dll", "WSAGetLastError", 0, w_geterror},
+    {"WS2_32.dll", "ord111", 0, w_geterror},
+    {"WS2_32.dll", "WSASetLastError", 1, w_seterror},
+    {"WS2_32.dll", "ord112", 1, w_seterror},
+    {"WS2_32.dll", "ioctlsocket", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord10", 3, w_invalid_socket},
+    {"WS2_32.dll", "ntohl", 1, w_swap32},
+    {"WS2_32.dll", "htonl", 1, w_swap32},
+    {"WS2_32.dll", "ord8", 1, w_swap32},
+    {"WS2_32.dll", "ord14", 1, w_swap32},
+    {"WS2_32.dll", "ntohs", 1, w_swap16},
+    {"WS2_32.dll", "htons", 1, w_swap16},
+    {"WS2_32.dll", "ord9", 1, w_swap16},
+    {"WS2_32.dll", "ord15", 1, w_swap16},
+    {"WS2_32.dll", "ord1", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord2", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord3", 1, w_invalid_socket},
+    {"WS2_32.dll", "ord4", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord5", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord6", 3, w_invalid_socket},
+    {"WS2_32.dll", "ord7", 5, w_invalid_socket},
+    {"WS2_32.dll", "ord13", 2, w_invalid_socket},
+    {"WS2_32.dll", "ord16", 4, w_invalid_socket},
+    {"WS2_32.dll", "ord17", 6, w_invalid_socket},
+    {"WS2_32.dll", "ord18", 5, w_invalid_socket},
+    {"WS2_32.dll", "ord19", 4, w_invalid_socket},
+    {"WS2_32.dll", "ord20", 6, w_invalid_socket},
+    {"WS2_32.dll", "ord21", 5, w_invalid_socket},
+    {"WS2_32.dll", "ord22", 2, w_invalid_socket},
+    {"WS2_32.dll", "gethostbyaddr", 3, w_reverse_unavailable},
+    {"WS2_32.dll", "ord51", 3, w_reverse_unavailable},
+    {"WS2_32.dll", "__WSAFDIsSet", 2, w_fd_isset},
+    {"WS2_32.dll", "ord151", 2, w_fd_isset},
+    {"WSOCK32.dll", "ord1", 3, w_invalid_socket},
+    {"WSOCK32.dll", "accept", 3, w_invalid_socket},
+    {"WSOCK32.dll", "ord2", 3, w_invalid_socket},
+    {"WSOCK32.dll", "bind", 3, w_invalid_socket},
+    {"WSOCK32.dll", "ord3", 1, w_invalid_socket},
+    {"WSOCK32.dll", "closesocket", 1, w_invalid_socket},
+    {"WSOCK32.dll", "ord4", 3, w_invalid_socket},
+    {"WSOCK32.dll", "connect", 3, w_invalid_socket},
+    {"WSOCK32.dll", "ord5", 3, w_invalid_socket},
+    {"WSOCK32.dll", "getpeername", 3, w_invalid_socket},
+    {"WSOCK32.dll", "ord6", 3, w_invalid_socket},
+    {"WSOCK32.dll", "getsockname", 3, w_invalid_socket},
+    {"WSOCK32.dll", "ord7", 5, w_invalid_socket},
+    {"WSOCK32.dll", "getsockopt", 5, w_invalid_socket},
+    {"WSOCK32.dll", "ord13", 2, w_invalid_socket},
+    {"WSOCK32.dll", "listen", 2, w_invalid_socket},
+    {"WSOCK32.dll", "ord16", 4, w_invalid_socket},
+    {"WSOCK32.dll", "recv", 4, w_invalid_socket},
+    {"WSOCK32.dll", "ord17", 6, w_invalid_socket},
+    {"WSOCK32.dll", "recvfrom", 6, w_invalid_socket},
+    {"WSOCK32.dll", "ord18", 5, w_invalid_socket},
+    {"WSOCK32.dll", "select", 5, w_invalid_socket},
+    {"WSOCK32.dll", "ord19", 4, w_invalid_socket},
+    {"WSOCK32.dll", "send", 4, w_invalid_socket},
+    {"WSOCK32.dll", "ord20", 6, w_invalid_socket},
+    {"WSOCK32.dll", "sendto", 6, w_invalid_socket},
+    {"WSOCK32.dll", "ord21", 5, w_invalid_socket},
+    {"WSOCK32.dll", "setsockopt", 5, w_invalid_socket},
+    {"WSOCK32.dll", "ord22", 2, w_invalid_socket},
+    {"WSOCK32.dll", "shutdown", 2, w_invalid_socket},
+    {"WSOCK32.dll", "gethostbyaddr", 3, w_reverse_unavailable},
+    {"WSOCK32.dll", "ord51", 3, w_reverse_unavailable},
+    {"WSOCK32.dll", "__WSAFDIsSet", 2, w_fd_isset},
+    {"WSOCK32.dll", "ord151", 2, w_fd_isset},
+    {"WS2_32.dll", "getnameinfo", 7, w_nameinfo},
+    {"iphlpapi.dll", "GetAdaptersInfo", 2, w_adapters},
+    {"WS2_32.dll", "WSACleanup", 0, w_WSACleanup},
+    {"WS2_32.dll", "ord116", 0, w_WSACleanup},
     // WINMM: implemented
     {"WINMM.dll", "timeGetTime", 0, m_timeGetTime},
     {"WINMM.dll", "timeGetDevCaps", 2, m_timeGetDevCaps},
@@ -2164,8 +2490,6 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "waveInReset", 1, nullptr},
     {"WINMM.dll", "waveInGetPosition", 3, nullptr},
     // Winsock 2: networking is out of scope, but the pop counts are not.
-    {"WS2_32.dll", "WSAStartup", 2, nullptr},
-    {"WS2_32.dll", "WSACleanup", 0, nullptr},
     {"WS2_32.dll", "WSAGetLastError", 0, nullptr},
     {"WS2_32.dll", "WSAIoctl", 9, nullptr},
     {"WS2_32.dll", "WSACreateEvent", 0, nullptr},
@@ -2176,26 +2500,27 @@ const ImportShim g_misc_shims[] = {
     {"WS2_32.dll", "WSARecv", 7, nullptr},
     {"WS2_32.dll", "WSARecvFrom", 9, nullptr},
     {"WS2_32.dll", "WSAGetOverlappedResult", 5, nullptr},
-    {"WS2_32.dll", "socket", 3, nullptr},
-    {"WS2_32.dll", "bind", 3, nullptr},
-    {"WS2_32.dll", "connect", 3, nullptr},
-    {"WS2_32.dll", "listen", 2, nullptr},
-    {"WS2_32.dll", "accept", 3, nullptr},
-    {"WS2_32.dll", "send", 4, nullptr},
-    {"WS2_32.dll", "recv", 4, nullptr},
-    {"WS2_32.dll", "sendto", 6, nullptr},
-    {"WS2_32.dll", "recvfrom", 6, nullptr},
-    {"WS2_32.dll", "select", 5, nullptr},
-    {"WS2_32.dll", "shutdown", 2, nullptr},
-    {"WS2_32.dll", "closesocket", 1, nullptr},
+    {"WS2_32.dll", "socket", 3, w_socket_unavailable},
+    {"WS2_32.dll", "ord23", 3, w_socket_unavailable},
+    {"WS2_32.dll", "bind", 3, w_invalid_socket},
+    {"WS2_32.dll", "connect", 3, w_invalid_socket},
+    {"WS2_32.dll", "listen", 2, w_invalid_socket},
+    {"WS2_32.dll", "accept", 3, w_invalid_socket},
+    {"WS2_32.dll", "send", 4, w_invalid_socket},
+    {"WS2_32.dll", "recv", 4, w_invalid_socket},
+    {"WS2_32.dll", "sendto", 6, w_invalid_socket},
+    {"WS2_32.dll", "recvfrom", 6, w_invalid_socket},
+    {"WS2_32.dll", "select", 5, w_invalid_socket},
+    {"WS2_32.dll", "shutdown", 2, w_invalid_socket},
+    {"WS2_32.dll", "closesocket", 1, w_invalid_socket},
     {"WS2_32.dll", "ioctlsocket", 3, nullptr},
-    {"WS2_32.dll", "getsockopt", 5, nullptr},
-    {"WS2_32.dll", "setsockopt", 5, nullptr},
-    {"WS2_32.dll", "getpeername", 3, nullptr},
-    {"WS2_32.dll", "getsockname", 3, nullptr},
+    {"WS2_32.dll", "getsockopt", 5, w_invalid_socket},
+    {"WS2_32.dll", "setsockopt", 5, w_invalid_socket},
+    {"WS2_32.dll", "getpeername", 3, w_invalid_socket},
+    {"WS2_32.dll", "getsockname", 3, w_invalid_socket},
     {"WS2_32.dll", "gethostbyname", 1, nullptr},
     {"WS2_32.dll", "gethostname", 2, nullptr},
-    {"NETAPI32.dll", "Netbios", 1, nullptr},
+
     {"DDRAW.dll", "DirectDrawCreate", 3, nullptr},
     {"DDRAW.dll", "DirectDrawEnumerateA", 2, nullptr},
     {"DINPUT.dll", "DirectInputCreateA", 4, nullptr},

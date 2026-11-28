@@ -19,6 +19,14 @@
 #include "dx.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "../runtime/win32.h"
+#include "../runtime/display_seam.h"
+#include "../platform/os.h"
+#include "game_config.h"
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
 #include "host_api.h"
 #include "d3d9_pipeline.h"
 #include "d3d9_raster.h"
@@ -185,27 +193,50 @@ void D9_GetAdapterIdentifier(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
+// game.toml's display_modes, then the current mode when the list lacks it. A
+// game with no list has the current mode alone.
+static std::vector<std::pair<uint32_t, uint32_t>> adapter_modes() {
+    static const uint32_t listed[][2] = RECOMP_DISPLAY_MODES;
+    uint32_t width, height, bpp;
+    win32_display_mode(&width, &height, &bpp);
+    std::vector<std::pair<uint32_t, uint32_t>> modes;
+    bool current = false;
+    for (size_t i = 0; listed[i][0]; ++i) {
+        modes.push_back({listed[i][0], listed[i][1]});
+        current |= listed[i][0] == width && listed[i][1] == height;
+    }
+    if (!current)
+        modes.push_back({width, height});
+    return modes;
+}
 void D9_GetAdapterModeCount(X86 *c) {
-    set_eax(c, 1);
+    set_eax(c, (uint32_t)adapter_modes().size());
 }
 
 // D3DDISPLAYMODE: width, height, refresh rate, format. X8R8G8B8 is 22.
-static void put_display_mode(uint32_t p) {
+static void put_mode(uint32_t p, uint32_t width, uint32_t height) {
     if (!p)
         return;
-    wr32(p + 0, 1280);
-    wr32(p + 4, 960);
+    wr32(p + 0, width);
+    wr32(p + 4, height);
     wr32(p + 8, 60);
     wr32(p + 12, 22);
+}
+static void put_display_mode(uint32_t p) {
+    uint32_t width, height, bpp;
+    win32_display_mode(&width, &height, &bpp);
+    put_mode(p, width, height);
 }
 void D9_EnumAdapterModes(X86 *c) {
     ComObj *factory = this_d3d9(c);
     const bool version8 = factory && factory->d3d_version == 8;
-    if (version8 && arg(c, 2)) {
+    const auto modes = adapter_modes();
+    const uint32_t mode = arg(c, version8 ? 2 : 3);
+    if (mode >= modes.size()) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    put_display_mode(arg(c, version8 ? 3 : 4));
+    put_mode(arg(c, version8 ? 3 : 4), modes[mode].first, modes[mode].second);
     com_ret(c, D3D_OK9);
 }
 void D9_GetAdapterDisplayMode(X86 *c) {
@@ -218,6 +249,24 @@ void D9_CheckDeviceType(X86 *c) {
 void D9_CheckDeviceFormat(X86 *c) {
     com_ret(c, D3D_OK9);
 }
+// D3DPRESENT_PARAMETERS.PresentationInterval as refreshes per Present:
+// DEFAULT and ONE wait for one, TWO..FOUR for that many, IMMEDIATE for none.
+static uint32_t sync_intervals(uint32_t interval) {
+    switch (interval) {
+    case 0x0u:
+    case 0x1u:
+        return 1;
+    case 0x2u:
+        return 2;
+    case 0x4u:
+        return 3;
+    case 0x8u:
+        return 4;
+    default: // D3DPRESENT_INTERVAL_IMMEDIATE
+        return 0;
+    }
+}
+
 // D3DMULTISAMPLE_TYPE and quality as a sample count: 2x and 4x, which every
 // Apple GPU renders. NONMASKABLE (1) offers them as quality levels 0 and 1.
 static uint32_t multisample_count(uint32_t type, uint32_t quality) {
@@ -394,6 +443,7 @@ void D9_CreateDevice(X86 *c) {
         dev->bpp = 32;
         dev->hwnd = rd32(present + (version8 ? 24 : 28));
         dev->samples = multisample_count(rd32(present + 16), version8 ? 0 : rd32(present + 20));
+        dev->sync_interval = version8 ? 0 : sync_intervals(rd32(present + 52));
         if (version8) {
             dev->d3d_format = rd32(present + 8) ? rd32(present + 8) : 22;
             dev->d3d_depth_format = rd32(present + 36);
@@ -457,11 +507,9 @@ D9_STUB(SetGammaRamp, 4)
 D9_STUB(GetGammaRamp, 3)
 D9_STUB(CreateVolumeTexture, 9)
 D9_STUB(UpdateSurface, 5)
-D9_STUB(UpdateTexture, 3)
 D9_STUB(GetRenderTargetData, 3)
 D9_STUB(GetFrontBufferData, 3)
 D9_STUB(ColorFill, 4)
-D9_STUB(GetRenderTarget, 3)
 D9_STUB(GetTransform, 3)
 D9_STUB(MultiplyTransform, 3)
 D9_STUB(SetMaterial, 2)
@@ -504,8 +552,6 @@ D9_STUB(GetVertexShaderConstantI, 4)
 D9_STUB(SetVertexShaderConstantB, 4)
 D9_STUB(GetVertexShaderConstantB, 4)
 D9_STUB(GetStreamSource, 5)
-D9_STUB(SetStreamSourceFreq, 3)
-D9_STUB(GetStreamSourceFreq, 3)
 D9_STUB(GetIndices, 2)
 D9_STUB(CreatePixelShader, 3)
 D9_STUB(SetPixelShader, 2)
@@ -547,6 +593,7 @@ void Dev_Reset(X86 *c) {
     dev->height = rd32(present + 4);
     const bool version8 = dev->d3d_version == 8;
     dev->samples = multisample_count(rd32(present + 16), version8 ? 0 : rd32(present + 20));
+    dev->sync_interval = version8 ? 0 : sync_intervals(rd32(present + 52));
     if (version8) {
         dev->d3d_format = rd32(present + 8) ? rd32(present + 8) : 22;
         dev->d3d_depth_format = rd32(present + 36);
@@ -627,6 +674,16 @@ void Dev_Clear(X86 *c) {
     }
     if (gpu_on()) {
         HostD9Target target = gpu_target(dev);
+        // RECOMP_D3D9_STATS: each distinct clear, once.
+        static const bool stats = recomp_env("D3D9_STATS") != nullptr;
+        if (stats) {
+            static std::set<std::string> seen;
+            char key[96];
+            snprintf(key, sizeof key, "flags %x colour %08x target %u depth %u", flags, color,
+                     target.color[0].id, target.depth.id);
+            if (seen.insert(key).second)
+                LOGW("d3d9: clear %s", key);
+        }
         int32_t vp[4];
         target_viewport(dev, target, vp);
         std::vector<int32_t> rs;
@@ -676,10 +733,53 @@ void Dev_Clear(X86 *c) {
 // (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
 // buffer goes to the host as a 32-bit frame: the first thing this module puts
 // on screen.
+// Occlusion-query polls answered "not yet": a game that spins on GetData
+// shows here as thousands per frame.
+static uint64_t g_query_pending_polls = 0;
+static void report_query_polls() {
+    static const bool stats = recomp_env("D3D9_STATS") != nullptr;
+    static uint64_t presents = 0, last = 0;
+    if (!stats || ++presents % 300)
+        return;
+    LOGW("d3d9: %.1f occlusion-query polls per frame answered not-ready",
+         double(g_query_pending_polls - last) / 300.0);
+    last = g_query_pending_polls;
+}
+
+// A Present with a sync interval returns at a vertical blank, and the game
+// paces its loop by that. Here it waits, in the scheduler, only for as long as
+// keeps it out of the refresh the previous frame went to (see
+// host_present_vsync_delay): a game that cannot keep up is not slowed further.
+// RECOMP_D3D9_VSYNC=0 presents at once, to measure how fast frames are made.
+static void present_vsync_wait(const ComObj *dev) {
+    static const char *env = recomp_env("D3D9_VSYNC");
+    if (!dev->sync_interval || (env && strcmp(env, "0") == 0))
+        return;
+    guest_sleep_seconds(host_present_vsync_delay((int)dev->sync_interval));
+}
+
+// RECOMP_HEAP_STATS: how full the guest heap is, every 600 presents. Present
+// holds the baton, so nothing changes the heap under the walk.
+void report_heap() {
+    static const bool stats = recomp_env("HEAP_STATS") != nullptr;
+    static uint32_t presents = 0;
+    static uint64_t peak = 0;
+    if (!stats || ++presents % 600)
+        return;
+    const HeapStats s = heap_stats();
+    peak = std::max(peak, s.used_bytes);
+    LOGW("heap: %llu MB used, peak %llu MB, %llu MB free, largest free %u MB, %u blocks",
+         (unsigned long long)(s.used_bytes >> 20), (unsigned long long)(peak >> 20),
+         (unsigned long long)(s.free_bytes >> 20), s.largest_free >> 20, s.used_blocks);
+}
+
 void Dev_Present(X86 *c) {
+    report_query_polls();
+    report_heap();
     ComObj *dev = this_device9(c);
     ComObj *bb = dev ? device_backbuffer(dev) : nullptr;
     if (bb && gpu_on()) {
+        present_vsync_wait(dev);
         gpu_sync(bb);
         ddraw_external_present_begin();
         host_present(nullptr, (int)bb->width, (int)bb->height, 32, nullptr, (int)bb->pitch);
@@ -743,6 +843,17 @@ static void gpu_before_lock(ComObj *s);
 static void gpu_after_unlock(ComObj *o, uint32_t lo, uint32_t hi);
 static void gpu_forget(ComObj *o);
 
+void d9_api_surface_sync(ComObj *surface, bool written) {
+    if (!surface)
+        return;
+    if (written) {
+        d9_raster_invalidate(surface->id);
+        gpu_after_unlock(surface, 0, uint32_t(surface->blob.size()));
+    } else {
+        gpu_before_lock(surface);
+    }
+}
+
 static uint32_t stage_lock(ComObj *o) {
     if (!o || o->blob.empty())
         return 0;
@@ -774,6 +885,13 @@ static void stage_unlock(ComObj *o) {
 static void d3d9_resource_destroy(ComObj *o) {
     if (o->d3d_version == 8)
         d3d8_resource_destroy(o);
+    else if (o->kind == K_D3D9TEXTURE) {
+        // The initial reference of each mip/face belongs to its texture.
+        for (uint32_t id : o->surfaces)
+            if (ComObj *surface = com_get(id))
+                com_release(surface);
+        o->surfaces.clear();
+    }
     if (o->pixels)
         heap_free(o->pixels);
     o->pixels = 0;
@@ -789,6 +907,8 @@ static void d3d9_resource_destroy(ComObj *o) {
 // their four characters.
 static uint32_t format_bytes(uint32_t fmt) {
     switch (fmt) {
+    case 20: // R8G8B8
+        return 3;
     case 27:
     case 28:
     case 41:
@@ -923,10 +1043,20 @@ struct GpuMirror {
     std::vector<uint8_t> cpu_dirty;      // by slot
     std::vector<uint8_t> gpu_newer;      // by slot
     uint32_t dirty_lo = 0, dirty_hi = 0; // buffers: the changed byte range
+    bool any_dirty = false;              // textures: some cpu_dirty slot is set
 };
 static std::unordered_map<uint32_t, GpuMirror> &gpu_mirrors() {
     static auto *m = new std::unordered_map<uint32_t, GpuMirror>();
     return *m;
+}
+// The object's mirror, created empty on first use. Every draw reaches the
+// mirrors of its targets, buffers and textures, so the object keeps a pointer
+// to its own: an unordered_map element stays put until it is erased, and
+// gpu_forget, the one place that erases, clears the pointer.
+static GpuMirror &mirror_of(ComObj *o) {
+    if (!o->gpu_mirror)
+        o->gpu_mirror = &gpu_mirrors()[o->id];
+    return *static_cast<GpuMirror *>(o->gpu_mirror);
 }
 // D3DUSAGE of every texture and surface, by id.
 static std::unordered_map<uint32_t, uint32_t> &resource_usage() {
@@ -987,7 +1117,7 @@ static ComObj *slot_surface(ComObj *o, uint32_t slot) {
 
 // Creates the mirror of a texture or stand-alone surface on first use.
 static GpuMirror &gpu_define(ComObj *o) {
-    GpuMirror &m = gpu_mirrors()[o->id];
+    GpuMirror &m = mirror_of(o);
     if (m.defined)
         return m;
     HostD9TextureDesc d{};
@@ -1014,6 +1144,7 @@ static GpuMirror &gpu_define(ComObj *o) {
     // A target's first contents are whatever is drawn; a texture's are what
     // the game wrote, so every slot starts out needing an upload.
     m.cpu_dirty.assign(n, d.usage ? 0 : 1);
+    m.any_dirty = !d.usage && n;
     m.gpu_newer.assign(n, 0);
     return m;
 }
@@ -1023,6 +1154,9 @@ static void gpu_sync(ComObj *o) {
     if (!o)
         return;
     GpuMirror &m = gpu_define(o);
+    if (!m.any_dirty)
+        return;
+    m.any_dirty = false;
     for (uint32_t slot = 0; slot < m.cpu_dirty.size(); ++slot) {
         if (!m.cpu_dirty[slot])
             continue;
@@ -1056,7 +1190,7 @@ static void gpu_after_unlock(ComObj *o, uint32_t lo, uint32_t hi) {
     if (!o)
         return;
     if (o->kind == K_D3D9VB || o->kind == K_D3D9IB) {
-        GpuMirror &m = gpu_mirrors()[o->id];
+        GpuMirror &m = mirror_of(o);
         if (m.dirty_hi <= m.dirty_lo) {
             m.dirty_lo = lo;
             m.dirty_hi = hi;
@@ -1072,8 +1206,10 @@ static void gpu_after_unlock(ComObj *o, uint32_t lo, uint32_t hi) {
     auto it = gpu_mirrors().find(id);
     if (it == gpu_mirrors().end())
         return; // not mirrored yet: its first use uploads everything
-    if (slot < it->second.cpu_dirty.size())
+    if (slot < it->second.cpu_dirty.size()) {
         it->second.cpu_dirty[slot] = 1;
+        it->second.any_dirty = true;
+    }
 }
 static void gpu_drawn_into(ComObj *s) {
     if (!s)
@@ -1092,7 +1228,7 @@ static void gpu_drawn_into(ComObj *s) {
 static void gpu_sync_buffer(ComObj *b) {
     if (!b)
         return;
-    GpuMirror &m = gpu_mirrors()[b->id];
+    GpuMirror &m = mirror_of(b);
     if (!m.defined) {
         m.defined = true;
         m.dirty_lo = 0;
@@ -1114,6 +1250,7 @@ static void gpu_forget(ComObj *o) {
             host_d9_texture_drop(o->id);
         gpu_mirrors().erase(it);
     }
+    o->gpu_mirror = nullptr;
     resource_usage().erase(o->id);
 }
 
@@ -1464,6 +1601,33 @@ void Dev_GetDepthStencilSurface(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
+// Return the currently bound surface, with the COM reference owned by the caller.
+void Dev_GetRenderTarget(X86 *c) {
+    ComObj *dev = this_device9(c);
+    uint32_t index = arg(c, 1), out = arg(c, 2);
+    if (!dev || index >= 4 || !out || !gm_valid(out, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    wr32(out, 0);
+    D9Pipeline &pl = d9_pipeline(dev->id);
+    ComObj *s = com_get(index ? pl.color_target[index] : dev->render_target);
+    if (!s && index == 0)
+        s = device_backbuffer(dev);
+    if (!s) {
+        com_ret(c, MAKE_D3DHRESULT(2150)); // D3DERR_NOTFOUND
+        return;
+    }
+    uint32_t surface = d9_api_view(s, IF_D3DSURFACE9);
+    if (!surface) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_addref(s);
+    wr32(out, surface);
+    com_ret(c, D3D_OK9);
+}
+
 void Dev_SetRenderTarget(X86 *c) {
     ComObj *dev = this_device9(c);
     ComObj *s = com_this(arg(c, 2));
@@ -1586,6 +1750,28 @@ void d9_api_stream(ComObj *dev, uint32_t stream, ComObj *vb, uint32_t offset, ui
     }
 }
 
+// (this, StreamNumber, Setting) and (this, StreamNumber, pSetting).
+void Dev_SetStreamSourceFreq(X86 *c) {
+    ComObj *dev = this_device9(c);
+    uint32_t stream = arg(c, 1), setting = arg(c, 2);
+    if (!dev || stream >= 8 || !setting || (setting & 0xc0000000u) == 0xc0000000u) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    d9_pipeline(dev->id).stream[stream].frequency = setting;
+    com_ret(c, D3D_OK9);
+}
+void Dev_GetStreamSourceFreq(X86 *c) {
+    ComObj *dev = this_device9(c);
+    uint32_t stream = arg(c, 1), out = arg(c, 2);
+    if (!dev || stream >= 8 || !out || !gm_valid(out, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    wr32(out, d9_pipeline(dev->id).stream[stream].frequency);
+    com_ret(c, D3D_OK9);
+}
+
 void Dev_SetStreamSource(X86 *c) {
     d9_api_stream(this_device9(c), arg(c, 1), com_this(arg(c, 2)), arg(c, 3), arg(c, 4));
     com_ret(c, D3D_OK9);
@@ -1610,7 +1796,9 @@ void Dev_SetTexture(X86 *c) {
     uint32_t stage = arg(c, 1);
     if (dev) {
         dev->texture_handle = tex ? tex->id : 0;
-        if (stage < 16)
+        if (stage >= 257 && stage <= 260) // D3DVERTEXTEXTURESAMPLER0-3
+            stage = 16 + (stage - 257);
+        if (stage < 20)
             d9_pipeline(dev->id).sampler_tex[stage] = tex ? tex->id : 0;
     }
     com_ret(c, D3D_OK9);
@@ -1738,8 +1926,14 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
         pl.vs_key = d9sh::code_key(pl.vs.data(), pl.vs.size());
     if (!pl.ps_key)
         pl.ps_key = d9sh::code_key(pl.ps.data(), pl.ps.size());
-    const d9sh::Program &vs = d9sh::program_for_key(pl.vs_key, pl.vs.data(), pl.vs.size());
-    const d9sh::Program &ps = d9sh::program_for_key(pl.ps_key, pl.ps.data(), pl.ps.size());
+    if (pl.vs_max_key != pl.vs_key) {
+        pl.vs_max_const = d9sh::program_for_key(pl.vs_key, pl.vs.data(), pl.vs.size()).max_const;
+        pl.vs_max_key = pl.vs_key;
+    }
+    if (pl.ps_max_key != pl.ps_key) {
+        pl.ps_max_const = d9sh::program_for_key(pl.ps_key, pl.ps.data(), pl.ps.size()).max_const;
+        pl.ps_max_key = pl.ps_key;
+    }
     d.vs_key = pl.vs_key;
     d.ps_key = pl.ps_key;
     d.vs = pl.vs.data();
@@ -1747,9 +1941,9 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
     d.ps = pl.ps.data();
     d.ps_size = (uint32_t)pl.ps.size();
     d.vconst = &pl.vconst[0][0];
-    d.vconst_count = std::min<uint32_t>(vs.max_const, 256);
+    d.vconst_count = std::min<uint32_t>(pl.vs_max_const, 256);
     d.pconst = &pl.pconst[0][0];
-    d.pconst_count = std::min<uint32_t>(ps.max_const, 32);
+    d.pconst_count = std::min<uint32_t>(pl.ps_max_const, 32);
     ComObj *decl = com_get(pl.declaration);
     if (!decl || decl->kind != K_D3D9DECL) {
         log_once("d3d9.gpu.nodecl", "d3d9: a draw with no vertex declaration is skipped");
@@ -1768,8 +1962,15 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
         d.stream[i].buffer = vb->id;
         d.stream[i].offset = pl.stream[i].offset;
         d.stream[i].stride = pl.stream[i].stride;
+        // Instancing is on whenever stream 0 says D3DSTREAMSOURCE_INDEXEDDATA,
+        // a count of 1 included: every vertex of that one instance still
+        // reads the instance stream's first element, not one each.
+        d.stream[i].instance_rate =
+            (pl.stream[i].frequency & 0x80000000u) && (pl.stream[0].frequency & 0x40000000u)
+                ? std::max(1u, pl.stream[i].frequency & 0x3fffffffu)
+                : 0;
     }
-    for (int s = 0; s < 16; ++s) {
+    for (int s = 0; s < 20; ++s) {
         ComObj *tex = com_get(pl.sampler_tex[s]);
         if (!tex || (tex->kind != K_D3D9TEXTURE && tex->kind != K_D3D9SURFACE))
             continue;
@@ -1856,6 +2057,10 @@ void d9_api_indexed_draw(ComObj *dev, uint32_t primitive, int32_t base_vertex, u
             d.base_vertex = base_vertex;
             d.index_buffer = ibo->id;
             d.index_size = ibo->rmask ? ibo->rmask : 2;
+            // Hardware instancing: stream 0 carries the instance count, and
+            // gpu_draw marks each instance-data stream with its step rate.
+            const uint32_t freq = d9_pipeline(dev->id).stream[0].frequency;
+            d.instance_count = (freq & 0x40000000u) ? std::max(1u, freq & 0x3fffffffu) : 1u;
             gpu_draw(dev, d);
         }
         return;
@@ -2070,16 +2275,57 @@ void Res_GetDevice(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
-// Lock hands the guest the storage this resource was created with. Unlock is
-// a no-op: there is nothing to upload to yet.
+// A buffer Lock hands the guest a copy of the buffer in guest memory and
+// remembers the bytes it covers; Unlock brings back and uploads only those.
+// Copying the whole buffer in and out on every Lock, and uploading all of it,
+// was the largest single cost of Anno 1404's frame: it refills big dynamic
+// buffers in small pieces many times a frame. A buffer locked a second time
+// keeps its guest copy, which only Locks write, so it never goes stale.
+static uint32_t buffer_stage_lock(ComObj *o, uint32_t offset, uint32_t size) {
+    const uint32_t total = (uint32_t)o->blob.size();
+    const uint32_t lo = offset, hi = size && size < total - offset ? offset + size : total;
+    if (o->lock_count++ == 0) {
+        if (!o->pixels) {
+            o->pixels = heap_alloc(total, false, 16);
+            if (!o->pixels) {
+                o->lock_count = 0;
+                return 0;
+            }
+            memcpy(gm_ptr(o->pixels), o->blob.data(), total);
+        }
+        ++o->lock_uses;
+        o->lock_lo = lo;
+        o->lock_hi = hi;
+    } else {
+        o->lock_lo = std::min(o->lock_lo, lo);
+        o->lock_hi = std::max(o->lock_hi, hi);
+    }
+    return o->pixels;
+}
+static void buffer_stage_unlock(ComObj *o) {
+    if (!o || o->lock_count <= 0)
+        return;
+    if (--o->lock_count != 0 || !o->pixels)
+        return;
+    const uint32_t lo = o->lock_lo, hi = std::min<uint32_t>(o->lock_hi, (uint32_t)o->blob.size());
+    if (hi > lo)
+        memcpy(o->blob.data() + lo, gm_ptr(o->pixels) + lo, hi - lo);
+    if (o->lock_uses < 2) {
+        heap_free(o->pixels);
+        o->pixels = 0;
+    }
+    d9_raster_invalidate(o->id);
+    if (hi > lo)
+        gpu_after_unlock(o, lo, hi);
+}
 static void buffer_lock(X86 *c) {
     ComObj *o = com_this_arg(c);
-    uint32_t offset = arg(c, 1), out = arg(c, 3);
+    uint32_t offset = arg(c, 1), size = arg(c, 2), out = arg(c, 3);
     if (!o || !out) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    uint32_t staged = offset < o->blob.size() ? stage_lock(o) : 0;
+    uint32_t staged = offset < o->blob.size() ? buffer_stage_lock(o, offset, size) : 0;
     com_out_ptr(out, staged ? staged + offset : 0);
     com_ret(c, staged ? D3D_OK9 : E_OUTOFMEMORY);
 }
@@ -2090,19 +2336,27 @@ void IB_Lock(X86 *c) {
     buffer_lock(c);
 }
 void Buf_Unlock(X86 *c) {
-    stage_unlock(com_this_arg(c));
+    buffer_stage_unlock(com_this_arg(c));
     com_ret(c, D3D_OK9);
 }
-// D3DVERTEXBUFFER_DESC / D3DINDEXBUFFER_DESC: Format, Type, Usage, Pool, Size.
+// D3DVERTEXBUFFER_DESC / D3DINDEXBUFFER_DESC: Format, Type, Usage, Pool,
+// Size, and for a vertex buffer its FVF. An index buffer's format is how a
+// mesh library tells 16-bit indices from 32-bit ones.
 void Buf_GetDesc(X86 *c) {
     ComObj *o = com_this_arg(c);
     uint32_t d = arg(c, 1);
-    if (!o || !d) {
+    const bool vertex = o && o->kind == K_D3D9VB;
+    if (!o || !d || !gm_valid(d, vertex ? 24 : 20)) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    memset(gm_ptr(d), 0, 20);
+    wr32(d, vertex ? 100u : (o->rmask == 4 ? 102u : 101u)); // VERTEXDATA, INDEX32/16
+    wr32(d + 4, vertex ? 6u : 7u); // D3DRTYPE_VERTEXBUFFER / D3DRTYPE_INDEXBUFFER
+    wr32(d + 8, o->d3d_usage);
+    wr32(d + 12, o->d3d_pool);
     wr32(d + 16, o->buf_bytes);
+    if (vertex)
+        wr32(d + 20, o->d3d_fvf);
     com_ret(c, D3D_OK9);
 }
 
@@ -2270,6 +2524,34 @@ void Tex_UnlockRect(X86 *c) {
     stage_unlock(texture_level(com_this_arg(c), arg(c, 1)));
     com_ret(c, D3D_OK9);
 }
+// Each level of the destination takes the source level of its own size: a
+// game fills a system-memory texture and sends it to the default pool this way.
+void Dev_UpdateTexture(X86 *c) {
+    ComObj *src = com_this(arg(c, 1)), *dst = com_this(arg(c, 2));
+    if (!src || !dst || src->kind != K_D3D9TEXTURE || dst->kind != K_D3D9TEXTURE) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    for (uint32_t l = 0; ComObj *to = texture_level(dst, l); ++l) {
+        ComObj *from = nullptr;
+        for (uint32_t s = 0; (from = texture_level(src, s)); ++s)
+            if (from->width == to->width && from->height == to->height)
+                break;
+        if (!from || from->rmask != to->rmask || from->blob.size() != to->blob.size()) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
+        d9_api_surface_sync(from, false);
+        const uint32_t staged = stage_lock(to);
+        if (!staged) {
+            com_ret(c, E_OUTOFMEMORY);
+            return;
+        }
+        memcpy(gm_ptr(staged), from->blob.data(), to->blob.size());
+        stage_unlock(to);
+    }
+    com_ret(c, D3D_OK9);
+}
 
 // D3DQUERYTYPE: 8 is EVENT, 9 OCCLUSION. An occlusion query with a GPU
 // renderer counts real samples; without one, or for any other type, the
@@ -2324,7 +2606,8 @@ void Query_GetData(X86 *c) {
             uint32_t count = 0;
             int r = it->second == 2 ? host_d9_query_result(q->id, &count) : 0;
             if (r == 0) {
-                com_ret(c, S_FALSE9); // not yet
+                ++g_query_pending_polls; // RECOMP_D3D9_STATS counts them per frame
+                com_ret(c, S_FALSE9);    // not yet
                 return;
             }
             value = r > 0 ? count : 1;
@@ -2424,13 +2707,16 @@ D9Pipeline &d9_pipeline(uint32_t device_id) {
     // Records are never erased and map nodes do not move, so the last one
     // asked for can be handed out again without a lookup.
     static auto *records = new std::map<uint32_t, D9Pipeline>();
-    static thread_local uint32_t last_id = 0;
-    static thread_local D9Pipeline *last = nullptr;
-    if (last && last_id == device_id)
-        return *last;
-    last = &(*records)[device_id];
-    last_id = device_id;
-    return *last;
+    struct Last {
+        uint32_t id;
+        D9Pipeline *pipeline;
+    };
+    static thread_local Last last = {0, nullptr};
+    if (last.pipeline && last.id == device_id)
+        return *last.pipeline;
+    last.pipeline = &(*records)[device_id];
+    last.id = device_id;
+    return *last.pipeline;
 }
 
 // (this, State, Value)
@@ -2513,7 +2799,9 @@ void Dev_SetRenderState(X86 *c) {
 void Dev_SetSamplerState(X86 *c) {
     ComObj *dev = this_device9(c);
     uint32_t sampler = arg(c, 1), type = arg(c, 2);
-    if (dev && sampler < 16 && type < 14) {
+    if (sampler >= 257 && sampler <= 260) // D3DVERTEXTEXTURESAMPLER0-3
+        sampler = 16 + (sampler - 257);
+    if (dev && sampler < 20 && type < 14) {
         D9Pipeline &p = d9_pipeline(dev->id);
         if (p.sampler_state[sampler][type] != arg(c, 3)) {
             p.sampler_state[sampler][type] = arg(c, 3);
@@ -2537,14 +2825,20 @@ static void write_registers(float (*table)[4], uint32_t limit, uint32_t start, u
 // (this, StartRegister, pConstantData, Vector4fCount)
 void Dev_SetVertexShaderConstantF(X86 *c) {
     ComObj *dev = this_device9(c);
-    if (dev)
-        write_registers(d9_pipeline(dev->id).vconst, 256, arg(c, 1), arg(c, 2), arg(c, 3));
+    if (dev) {
+        D9Pipeline &pl = d9_pipeline(dev->id);
+        write_registers(pl.vconst, 256, arg(c, 1), arg(c, 2), arg(c, 3));
+        ++pl.const_gen[0];
+    }
     com_ret(c, D3D_OK9);
 }
 void Dev_SetPixelShaderConstantF(X86 *c) {
     ComObj *dev = this_device9(c);
-    if (dev)
-        write_registers(d9_pipeline(dev->id).pconst, 32, arg(c, 1), arg(c, 2), arg(c, 3));
+    if (dev) {
+        D9Pipeline &pl = d9_pipeline(dev->id);
+        write_registers(pl.pconst, 32, arg(c, 1), arg(c, 2), arg(c, 3));
+        ++pl.const_gen[1];
+    }
     com_ret(c, D3D_OK9);
 }
 

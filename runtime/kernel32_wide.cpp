@@ -82,6 +82,23 @@ void k_GetFullPathNameW(X86 *c) {
     }
     set_eax(c, n);
 }
+// The size and success result count UTF-16 units, not UTF-8 bytes. A sizing
+// query or short buffer reports room for the NUL without modifying the buffer.
+void k_GetCurrentDirectoryW(X86 *c) {
+    const std::string directory = current_directory_named();
+    uint32_t capacity = arg(c, 0), destination = arg(c, 1);
+    uint32_t need = wide_units(directory) + 1;
+    if (!destination || capacity < need) {
+        set_eax(c, need);
+        return;
+    }
+    if (!gm_valid(destination, need * 2)) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, gm_put_wstr(destination, directory, capacity));
+}
 void k_GetSystemDirectoryW(X86 *c) {
     const std::string dir = "C:\\Windows\\System32";
     uint32_t cap = arg(c, 1);
@@ -738,8 +755,9 @@ uint32_t virtual_query(uint32_t address, uint32_t out, uint32_t len) {
         uint32_t base, end, type, protection;
     };
     std::vector<Region> regions = {{loader_image_base(), loader_image_limit(), 0x1000000, 0x40},
-                                   {HEAP_BASE, HEAP_LIMIT, 0x20000, 4},
                                    {STACK_LIMIT, STACK_TOP, 0x20000, 4}};
+    for (const HeapRegion &r : heap_regions())
+        regions.push_back({r.base, r.end, 0x20000, 4});
     for (uint32_t i = 0; const LoaderModule *m = loader_module(i); ++i)
         regions.push_back({m->base, m->base + m->size, 0x1000000, 0x40});
     uint32_t page = address & ~0xfffu, end = GUEST_SIZE, allocation = 0, type = 0, protection = 0;
@@ -960,6 +978,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "FindFirstFileW", 2, k_FindFirstFileW},
     {"KERNEL32.dll", "FindNextFileW", 2, k_FindNextFileW},
     {"KERNEL32.dll", "GetFullPathNameW", 4, k_GetFullPathNameW},
+    {"KERNEL32.dll", "GetCurrentDirectoryW", 2, k_GetCurrentDirectoryW},
     {"KERNEL32.dll", "GetFileAttributesW", 1, k_GetFileAttributesW},
     {"KERNEL32.dll", "GetFileAttributesExW", 3, k_GetFileAttributesExW},
     {"KERNEL32.dll", "SetFileAttributesW", 2, k_SetFileAttributesW},

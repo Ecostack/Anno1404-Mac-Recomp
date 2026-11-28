@@ -383,3 +383,6 @@ extern "C" void host_present_seal_window(void);
 // Seconds to the presenter's next refresh boundary, `intervals` refreshes
 // on; zero on a headless presenter. The caller waits it out itself.
 extern "C" double host_present_refresh_delay(int intervals);
+// Seconds a vsynced present waits so that it does not share a refresh with
+// the one before; zero when it would not, or on a headless presenter.
+extern "C" double host_present_vsync_delay(int intervals);

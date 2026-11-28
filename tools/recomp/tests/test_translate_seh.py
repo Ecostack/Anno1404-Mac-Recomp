@@ -13,8 +13,8 @@ BASE = 0x0D02A000
 
 
 def emitted_body(text, address):
-    shared = "static void body_%08x(X86 *c, uint32_t entry_) {" % address
-    start = shared if shared in text else "void fn_%08x(X86 *c) {" % address
+    shared = "static void body_%08x(X86 *restrict c, uint32_t entry_) {" % address
+    start = shared if shared in text else "void fn_%08x(X86 *restrict c) {" % address
     return text.split(start, 1)[1].split("\n}", 1)[0]
 
 
@@ -45,7 +45,7 @@ def test_popped_return_helper_adopts_only_an_escaping_frame(tmp_path, monkeypatc
     assert ("recomp_seh_frame_adopt(c)" in body) == (not restore)
     if not restore:
         assert body.index("CALL_FN(%08x)" % helper) < body.index("recomp_seh_frame_adopt")
-        assert "if (b_) { if (setjmp(*b_)) { recomp_seh_land(c); return; } }" in body
+        assert "if (b_) { if (recomp_seh_setjmp(*b_)) { recomp_seh_land(c); return; } }" in body
         assert "&& setjmp" not in body
     assert "c->eip = c->r[2]; recomp_return(c); return;" in helper_body
 
@@ -61,7 +61,7 @@ def test_pop_fs_register_restore_in_a_separate_helper(tmp_path, monkeypatch, zer
     img = synthetic_image({restore: raw}, base=BASE, size=0x1000)
     img.code_pointers = lambda *a, **kw: (set(), set())
     text = translate_entry_fixture(tmp_path, monkeypatch, img, {restore: raw})
-    body = text.split("void fn_%08x(X86 *c) {" % restore, 1)[1].split("\n}", 1)[0]
+    body = text.split("void fn_%08x(X86 *restrict c) {" % restore, 1)[1].split("\n}", 1)[0]
     assert ("recomp_seh_frame_leave(c)" in body) == zeroed
     assert "c->eip = c->r[1]; recomp_return(c); return;" in body
     assert "recomp_jump(c, t_)" not in body
@@ -107,7 +107,7 @@ def test_checkpoints_live_in_the_establishing_function(absolute):
     case, _, _ = seh_case(absolute=absolute)
     text = translate_case(case)
     assert "recomp_seh_frame_enter(c)" in text
-    assert "if (setjmp(*b_)) { recomp_seh_land(c); return; }" in text
+    assert "if (recomp_seh_setjmp(*b_)) { recomp_seh_land(c); return; }" in text
     assert "recomp_seh_frame_leave(c)" in text
 
 
@@ -133,6 +133,21 @@ def test_a_handler_that_is_not_a_delphi_stub_still_translates(tmp_path, monkeypa
     text = translate_entry_fixture(tmp_path, monkeypatch, img, {BASE: caller})
     assert "fn_%08x" % BASE in text        # the image translated at all
     assert "recomp_seh_frame_enter(c)" in emitted_body(text, BASE)
+
+
+def test_msvc_frame_with_intervening_register_initialization(tmp_path, monkeypatch):
+    handler = BASE + 0x100
+    # Read the previous chain before pushing state and handler; initialize EAX
+    # after saving it, but before publishing the new registration.
+    caller = bytes.fromhex("64a1000000006aff") + b"\x68" + struct.pack("<I", handler)
+    caller += bytes.fromhex("50b80100000064892500000000")
+    caller += bytes.fromhex("5a595964891500000000c3")
+    blocks = {BASE: caller, handler: bytes.fromhex("558bec33c05dc3")}
+    img = synthetic_image(blocks, base=BASE, size=0x1000)
+    img.code_pointers = lambda *a, **kw: (set(), set())
+    text = translate_entry_fixture(tmp_path, monkeypatch, img, {BASE: caller})
+    assert "recomp_seh_frame_enter(c)" in emitted_body(text, BASE)
+    assert "recomp_seh_frame_leave(c)" in emitted_body(text, BASE)
 
 
 def test_other_teb_writes_do_not_create_checkpoints():
@@ -321,3 +336,162 @@ def test_a_handler_that_is_no_delphi_stub_yields_no_landings():
         img.seh_landings(handler)
     with pytest.raises(T.TranslateError):
         img.seh_landings(outside)
+
+
+@pytest.mark.parametrize('read,extra,recognized', [
+    ('MOV EAX,FS:[0x0]', '', True),
+    ('MOV EAX,FS:[0x4]', '', False),
+    ('MOV EAX,FS:[0x0]', 'XOR EAX,EAX', False),
+])
+def test_register_saved_exception_chain_is_checked_before_checkpoint(read, extra, recognized):
+    from test_translate_insns import NoImage, Opts
+    source = ['PUSH EBP', 'MOV EBP,ESP', 'PUSH 0x00402000', read]
+    if extra:
+        source.append(extra)
+    source += ['PUSH EAX', 'MOV dword ptr FS:[0x0],ESP', 'SUB ESP,0x10',
+               'ADD ESP,0x10', 'POP EAX', 'MOV dword ptr FS:[0x0],EAX',
+               'ADD ESP,0x4', 'POP EBP', 'RET']
+    listing = ''.join('%08x  %s\n' % (0x401000 + i * 8, ins) for i, ins in enumerate(source))
+    fn = T.Function(0x401000, 'registered_exception_frame', len(source) * 8,
+                    T.parse_listing_text(listing))
+    fn.measure(NoImage())
+    sites = T.seh_frame_sites(fn)
+    assert bool(sites) == recognized
+    if recognized:
+        assert list(sites.values()) == [0x402000]
+        tr = T.Translator(NoImage(), {fn.addr}, Opts())
+        tr.prepare(fn)
+        body = '\n'.join(tr.translate(fn))
+        assert body.count('recomp_seh_frame_enter(c)') == 1
+        assert 'setjmp(*b_)' in body
+        assert 'recomp_seh_frame_leave(c)' in body
+
+
+# MSVC /GS frames publish the record after the cookie and saved registers, so
+# MOV FS:[0],reg stores LEA reg,[EBP+d] rather than ESP. The first spelling is
+# Anno 1404's 00dd7700, whose missing checkpoint aborted Quickstart.
+GS_LARGE_FRAME = ['PUSH EBP', 'LEA EBP,[ESP + 0xfffffefc]', 'SUB ESP,0x104', 'PUSH -0x1',
+                  'PUSH 0x00402000', 'MOV EAX,FS:[0x0]', 'PUSH EAX', 'SUB ESP,0x24',
+                  'MOV EAX,[0x00403000]', 'XOR EAX,EBP', 'MOV dword ptr [EBP + 0x100],EAX',
+                  'PUSH EBX', 'PUSH ESI', 'PUSH EDI', 'PUSH EAX', 'LEA EAX,[EBP + -0xc]',
+                  'MOV FS:[0x0],EAX']
+GS_FRAME = ['PUSH EBP', 'MOV EBP,ESP', 'PUSH -0x1', 'PUSH 0x00402000', 'MOV EAX,FS:[0x0]',
+            'PUSH EAX', 'SUB ESP,0x10', 'MOV EAX,[0x00403000]', 'XOR EAX,EBP', 'PUSH EAX',
+            'LEA EAX,[EBP + -0xc]', 'MOV FS:[0x0],EAX']
+GS_EPILOGUE = ['MOV ECX,dword ptr [EBP + -0xc]', 'MOV dword ptr FS:[0x0],ECX', 'LEAVE', 'RET']
+# The CRT's __SEH_prolog4: it builds the caller's EH4 record above its own
+# return address and returns with it published, so its caller adopts it.
+SEH_PROLOG4 = ['PUSH 0x00402000', 'PUSH dword ptr FS:[0x0]', 'MOV EAX,dword ptr [ESP + 0x10]',
+               'MOV dword ptr [ESP + 0x10],EBP', 'LEA EBP,[ESP + 0x10]', 'SUB ESP,EAX',
+               'PUSH EBX', 'PUSH ESI', 'PUSH EDI', 'MOV EAX,[0x00403000]',
+               'XOR dword ptr [EBP + -0x4],EAX', 'XOR EAX,EBP', 'PUSH EAX',
+               'MOV dword ptr [EBP + -0x18],ESP', 'PUSH dword ptr [EBP + -0x8]',
+               'MOV EAX,dword ptr [EBP + -0x4]', 'MOV dword ptr [EBP + -0x4],0xfffffffe',
+               'MOV dword ptr [EBP + -0x8],EAX', 'LEA EAX,[EBP + -0x10]', 'MOV FS:[0x0],EAX',
+               'RET']
+
+
+def gs_frame_sites(source, branch_into=None, epilogue=GS_EPILOGUE):
+    from test_translate_insns import NoImage
+    if branch_into is not None:
+        source = source + ['JMP 0x%08x' % (0x401000 + branch_into * 8)]
+    source = source + epilogue
+    listing = ''.join('%08x  %s\n' % (0x401000 + i * 8, ins) for i, ins in enumerate(source))
+    fn = T.Function(0x401000, 'gs_exception_frame', len(source) * 8,
+                    T.parse_listing_text(listing))
+    fn.measure(NoImage())
+    return fn, T.seh_frame_sites(fn)
+
+
+@pytest.mark.parametrize('source', [GS_LARGE_FRAME, GS_FRAME], ids=['large-frame', 'gs-frame'])
+def test_gs_frame_published_through_a_register_gets_a_checkpoint(source):
+    from test_translate_insns import NoImage, Opts
+    fn, sites = gs_frame_sites(source)
+    assert sites == {len(source) - 1: 0x402000}
+    tr = T.Translator(NoImage(), {fn.addr}, Opts())
+    tr.prepare(fn)
+    body = '\n'.join(tr.translate(fn))
+    assert body.count('recomp_seh_frame_enter(c)') == 1
+    assert 'recomp_seh_frame_leave(c)' in body
+
+
+@pytest.mark.parametrize('edit', ['wrong-record', 'handler-not-immediate', 'extra-push',
+                                  'swapped-order', 'chain-clobbered', 'branch-target'])
+def test_gs_frame_without_a_proven_record_gets_no_checkpoint(edit):
+    source = list(GS_LARGE_FRAME)
+    branch_into = None
+    if edit == 'wrong-record':
+        source[-2] = 'LEA EAX,[EBP + -0x8]'
+    elif edit == 'handler-not-immediate':
+        source[4] = 'PUSH ECX'
+    elif edit == 'extra-push':
+        source.insert(6, 'PUSH ECX')
+    elif edit == 'swapped-order':
+        source[4:7] = ['MOV EAX,FS:[0x0]', 'PUSH EAX', 'PUSH 0x00402000']
+    elif edit == 'chain-clobbered':
+        source.insert(6, 'XOR EAX,EAX')
+    else:
+        branch_into = 8
+    assert gs_frame_sites(source, branch_into)[1] == {}
+
+
+def test_seh_prolog4_helper_publishes_a_proven_record():
+    fn, sites = gs_frame_sites(SEH_PROLOG4, epilogue=[])
+    assert sites == {len(SEH_PROLOG4) - 2: 0x402000}
+    wrong = list(SEH_PROLOG4)
+    wrong[-3] = 'LEA EAX,[EBP + -0xc]'
+    assert gs_frame_sites(wrong, epilogue=[])[1] == {}
+
+
+class EH4Image(object):
+    """Just enough image for scope-table recognition: one data and one code range."""
+    data_ranges = [(0x500000, 0x501000, '.rdata')]
+
+    def __init__(self, words):
+        self.words = words
+
+    def rd32(self, va):
+        return self.words.get(va, 0)
+
+    def is_exec(self, va):
+        return 0x401000 <= va < 0x402000
+
+
+@pytest.mark.parametrize('enclosing,filter_,valid', [
+    (0xfffffffe, 0x401100, True), (0xfffffffe, 0, True), (1, 0x401100, False),
+    (0xfffffffe, 0x600000, False)])
+def test_eh4_scope_table_names_its_filters_and_handlers(enclosing, filter_, valid):
+    from test_translate_insns import NoImage
+    table = 0x500000
+    words = {table: 0xfffffffe, table + 4: 0, table + 8: 0xffffffb4, table + 12: 0,
+             table + 16: enclosing, table + 20: filter_, table + 24: 0x401200,
+             table + 28: 0, table + 32: 0x401300, table + 36: 0x401310}
+    source = ['PUSH 0x2c', 'PUSH 0x%08x' % table, 'CALL 0x00401800', 'RET']
+    listing = ''.join('%08x  %s\n' % (0x401000 + i * 8, ins) for i, ins in enumerate(source))
+    fn = T.Function(0x401000, 'eh4_caller', len(source) * 8, T.parse_listing_text(listing))
+    fn.measure(NoImage())
+    got = T.Image.eh4_scope_targets(EH4Image(words), [fn])
+    if valid:
+        # The second record is nested in the first and is found too.
+        assert got == {t for t in (filter_, 0x401200, 0x401300, 0x401310) if t}
+    else:
+        assert got == set()
+
+
+def test_a_body_ending_on_a_padded_call_does_not_fall_out():
+    """An EH4 __except block calling _exit ends at the CALL; INT3 follows."""
+    from test_translate_insns import NoImage, Opts
+
+    class Padded(NoImage):
+        base, size = 0x401000, 0x1000
+        data = bytes(0x06) + b'\xe8' + bytes(4) + b'\xcc' * 8
+
+    source = ['MOV ESP,dword ptr [EBP + -0x18]', 'PUSH dword ptr [EBP + -0x1c]', 'CALL 0x00401800']
+    listing = '00401000  %s\n00401003  %s\n00401006  %s\n' % tuple(source)
+    fn = T.Function(0x401000, 'except_block', 0x0b, T.parse_listing_text(listing))
+    tr = T.Translator(Padded(), {fn.addr, 0x401800}, Opts())
+    fn.measure(tr.image)
+    tr.prepare(fn)
+    body = '\n'.join(tr.translate(fn))
+    assert 'recomp_unknown_call(c, 0x40100bu); return;' in body
+    assert 'recomp_jump(c, 0x40100bu)' not in body

@@ -70,6 +70,13 @@ extern uint8_t *g_mem;
 #define GUEST_SHIM_BASE 0x0ff00000u
 #define GUEST_SHIM_END 0x10000000u
 #define GUEST_SHIM_STRIDE 16u
+/* The most [game] guest_size may be. A 32-bit value at or above this is never a
+ * guest pointer, so the runtime's own tokens live there: D3DX handles from
+ * 0xf1000000, pseudo modules from GUEST_MODULE_TOKENS, cryptography handles
+ * from GUEST_CRYPTO_TOKENS. */
+#define GUEST_ARENA_MAX 0xf0000000u
+#define GUEST_MODULE_TOKENS 0xf5000000u
+#define GUEST_CRYPTO_TOKENS 0xf6000000u
 #define GUEST_RETURN_SENTINEL 0x0fdfff00u
 /* Windows maps nothing in the first 64 KB, so a read or a write through a
  * null pointer faults and the program's own handlers see it. A flat arena
@@ -103,27 +110,43 @@ extern uint8_t *g_mem;
  * the accessors below are what call it. */
 void recomp_null_access(uint32_t addr, int write);
 
-/* Little-endian host (ARM64) matches the guest, so memcpy is a plain load. */
-RECOMP_HOT_INLINE uint8_t rd8(uint32_t a) {
+/* Little-endian host (ARM64) matches the guest, so memcpy is a plain load.
+ * The _m forms take the arena base: generated code passes a copy of g_mem it
+ * read once, which the compiler keeps in a register. A byte-wise store may
+ * alias any global, so reading g_mem itself meant reloading it before every
+ * guest access, a dependent load in front of each one. */
+RECOMP_HOT_INLINE uint8_t rd8_m(const uint8_t *m, uint32_t a) {
     RECOMP_NULL_GUARD(a, 0);
-    return g_mem[a];
+    return m[a];
 }
-RECOMP_HOT_INLINE uint16_t rd16(uint32_t a) {
+RECOMP_HOT_INLINE uint16_t rd16_m(const uint8_t *m, uint32_t a) {
     RECOMP_NULL_GUARD(a, 0);
     uint16_t v;
-    memcpy(&v, g_mem + a, 2);
+    memcpy(&v, m + a, 2);
     return v;
 }
-RECOMP_HOT_INLINE uint32_t rd32(uint32_t a) {
+RECOMP_HOT_INLINE uint32_t rd32_m(const uint8_t *m, uint32_t a) {
     RECOMP_NULL_GUARD(a, 0);
     uint32_t v;
-    memcpy(&v, g_mem + a, 4);
+    memcpy(&v, m + a, 4);
     return v;
 }
-RECOMP_HOT_INLINE uint64_t rd64(uint32_t a) {
+RECOMP_HOT_INLINE uint64_t rd64_m(const uint8_t *m, uint32_t a) {
     uint64_t v;
-    memcpy(&v, g_mem + a, 8);
+    memcpy(&v, m + a, 8);
     return v;
+}
+RECOMP_HOT_INLINE uint8_t rd8(uint32_t a) {
+    return rd8_m(g_mem, a);
+}
+RECOMP_HOT_INLINE uint16_t rd16(uint32_t a) {
+    return rd16_m(g_mem, a);
+}
+RECOMP_HOT_INLINE uint32_t rd32(uint32_t a) {
+    return rd32_m(g_mem, a);
+}
+RECOMP_HOT_INLINE uint64_t rd64(uint32_t a) {
+    return rd64_m(g_mem, a);
 }
 /* A guest-memory watchpoint.  RECOMP_WATCH=<hex address>[:<length>] reports
  * every write that touches those bytes together with the host backtrace, which
@@ -161,51 +184,103 @@ static inline void recomp_dirty(uint32_t a, uint32_t n) {
     }
 }
 
-static inline void recomp_watch(uint32_t a, uint32_t n, uint64_t v) {
-    if (g_watch_len != 0 && a < g_watch_base + g_watch_len && g_watch_base < a + n)
-        recomp_watch_hit(a, n, v);
-    if (g_dirty_count != 0)
-        recomp_dirty(a, n);
+/* LOCK-prefixed instructions (and XCHG with memory) run inside this one host
+ * spinlock, so they are atomic against each other even when a parallel
+ * stretch runs guest code beside the baton holder. The x86 locked operations
+ * are full barriers; so are these. */
+extern uint32_t g_guest_lock;
+static inline void recomp_lock_acquire(void) {
+    while (__atomic_exchange_n(&g_guest_lock, 1u, __ATOMIC_SEQ_CST))
+        while (__atomic_load_n(&g_guest_lock, __ATOMIC_RELAXED)) {
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+}
+static inline void recomp_lock_release(void) {
+    __atomic_store_n(&g_guest_lock, 0u, __ATOMIC_SEQ_CST);
 }
 
-RECOMP_HOT_INLINE void wr8(uint32_t a, uint8_t v) {
+/* Nonzero while a watch or a dirty range is armed. Every guest store checks
+ * it, so the common case is one load and a branch never taken rather than
+ * one per hook; whoever arms or disarms a hook refreshes it. */
+extern uint32_t g_store_hooks;
+static inline void recomp_store_hooks_refresh(void) {
+    g_store_hooks = (g_watch_len != 0 || g_dirty_count != 0) ? 1u : 0u;
+}
+
+/* What an armed hook does with a store; out of line, as it almost never runs. */
+void recomp_store_hooks_slow(uint32_t a, uint32_t n, uint64_t v);
+/* Every guest store runs this, so it has to inline: left to itself the
+ * compiler kept an out-of-line copy per generated file, and the call to test
+ * an unarmed flag was the largest single cost of Anno 1404's main thread. */
+RECOMP_HOT_INLINE void recomp_watch(uint32_t a, uint32_t n, uint64_t v) {
+    if (RECOMP_UNLIKELY(g_store_hooks != 0))
+        recomp_store_hooks_slow(a, n, v);
+}
+
+RECOMP_HOT_INLINE void wr8_m(uint8_t *m, uint32_t a, uint8_t v) {
     RECOMP_NULL_GUARD(a, 1);
-    g_mem[a] = v;
+    m[a] = v;
     recomp_watch(a, 1, v);
 }
-RECOMP_HOT_INLINE void wr16(uint32_t a, uint16_t v) {
+RECOMP_HOT_INLINE void wr16_m(uint8_t *m, uint32_t a, uint16_t v) {
     RECOMP_NULL_GUARD(a, 1);
-    memcpy(g_mem + a, &v, 2);
+    memcpy(m + a, &v, 2);
     recomp_watch(a, 2, v);
 }
-RECOMP_HOT_INLINE void wr32(uint32_t a, uint32_t v) {
+RECOMP_HOT_INLINE void wr32_m(uint8_t *m, uint32_t a, uint32_t v) {
     RECOMP_NULL_GUARD(a, 1);
-    memcpy(g_mem + a, &v, 4);
+    memcpy(m + a, &v, 4);
     recomp_watch(a, 4, v);
 }
-RECOMP_HOT_INLINE void wr64(uint32_t a, uint64_t v) {
-    memcpy(g_mem + a, &v, 8);
+RECOMP_HOT_INLINE void wr64_m(uint8_t *m, uint32_t a, uint64_t v) {
+    memcpy(m + a, &v, 8);
     recomp_watch(a, 8, v);
 }
-RECOMP_HOT_INLINE float rdf32(uint32_t a) {
+RECOMP_HOT_INLINE float rdf32_m(const uint8_t *m, uint32_t a) {
     float v;
-    memcpy(&v, g_mem + a, 4);
+    memcpy(&v, m + a, 4);
     return v;
 }
-RECOMP_HOT_INLINE double rdf64(uint32_t a) {
+RECOMP_HOT_INLINE double rdf64_m(const uint8_t *m, uint32_t a) {
     double v;
-    memcpy(&v, g_mem + a, 8);
+    memcpy(&v, m + a, 8);
     return v;
 }
-RECOMP_HOT_INLINE void wrf32(uint32_t a, float v) {
-    memcpy(g_mem + a, &v, 4);
+RECOMP_HOT_INLINE void wrf32_m(uint8_t *m, uint32_t a, float v) {
+    memcpy(m + a, &v, 4);
     if (g_dirty_count != 0)
         recomp_dirty(a, 4);
 }
-RECOMP_HOT_INLINE void wrf64(uint32_t a, double v) {
-    memcpy(g_mem + a, &v, 8);
+RECOMP_HOT_INLINE void wrf64_m(uint8_t *m, uint32_t a, double v) {
+    memcpy(m + a, &v, 8);
     if (g_dirty_count != 0)
         recomp_dirty(a, 8);
+}
+RECOMP_HOT_INLINE void wr8(uint32_t a, uint8_t v) {
+    wr8_m(g_mem, a, v);
+}
+RECOMP_HOT_INLINE void wr16(uint32_t a, uint16_t v) {
+    wr16_m(g_mem, a, v);
+}
+RECOMP_HOT_INLINE void wr32(uint32_t a, uint32_t v) {
+    wr32_m(g_mem, a, v);
+}
+RECOMP_HOT_INLINE void wr64(uint32_t a, uint64_t v) {
+    wr64_m(g_mem, a, v);
+}
+RECOMP_HOT_INLINE float rdf32(uint32_t a) {
+    return rdf32_m(g_mem, a);
+}
+RECOMP_HOT_INLINE double rdf64(uint32_t a) {
+    return rdf64_m(g_mem, a);
+}
+RECOMP_HOT_INLINE void wrf32(uint32_t a, float v) {
+    wrf32_m(g_mem, a, v);
+}
+RECOMP_HOT_INLINE void wrf64(uint32_t a, double v) {
+    wrf64_m(g_mem, a, v);
 }
 
 /* 80-bit x87 extended precision.  x87 registers are `double` here (plan
@@ -315,6 +390,10 @@ struct X86 {
      * leaves MMX without EMMS and then uses the FPU sees its old values, not
      * the MMX ones, which no game this runtime serves relies on. */
     uint64_t mm[8];
+    /* The host thread's SEH bookkeeping, cached here so the frame hooks
+     * every SEH-framed call runs need no thread-local lookup (seh.cpp checks
+     * that it belongs to the calling thread before using it). */
+    void *host_seh;
 };
 typedef struct X86 X86;
 
@@ -343,6 +422,16 @@ static inline float xmm_f32(const X86 *c, int reg) {
 }
 static inline void xmm_set_f32(X86 *c, int reg, float v) {
     memcpy(&c->xmm[reg][0], &v, 4);
+}
+
+/* CVTTSS2SI/CVTTSD2SI truncate toward zero regardless of MXCSR. Masked
+ * invalid conversions return x86's integer indefinite, including NaN and
+ * out-of-range values; avoid an undefined host float-to-integer cast. */
+static inline uint32_t recomp_sse_cvtt_i32(double value) {
+    double whole = trunc(value);
+    if (!isfinite(whole) || whole < -2147483648.0 || whole > 2147483647.0)
+        return 0x80000000u;
+    return (uint32_t)(int32_t)whole;
 }
 
 /* SQRTSD and SQRTSS of a negative operand return the "indefinite" quiet NaN,
@@ -375,12 +464,86 @@ static inline float recomp_sse_sqrtf(float v) {
     return sqrtf(v);
 }
 
+/* Packed SSE works on the dword lanes of struct X86's XMM registers (or of
+ * memory): these reinterpret one lane, or a lane pair, as a float or double. */
+static inline float recomp_lane_f32(uint32_t bits) {
+    float v;
+    memcpy(&v, &bits, 4);
+    return v;
+}
+static inline uint32_t recomp_f32_lane(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    return bits;
+}
+static inline double recomp_lanes_f64(uint32_t lo, uint32_t hi) {
+    uint64_t bits = (uint64_t)lo | ((uint64_t)hi << 32);
+    double v;
+    memcpy(&v, &bits, 8);
+    return v;
+}
+static inline uint64_t recomp_f64_bits(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    return bits;
+}
+/* x86's NaN results for SSE arithmetic: a NaN operand comes back quieted,
+ * the first operand's when both are NaNs; an invalid operation on numbers
+ * (0/0, inf-inf, 0*inf) gives the "indefinite" NaN, which has its sign set.
+ * The ARM host's generated NaN is positive, so a result that is a NaN with
+ * no NaN operand is replaced. */
+static inline float recomp_sse_nanf(float r, float a, float b) {
+    if (r == r)
+        return r;
+    uint32_t bits = 0xffc00000u;
+    if (a != a)
+        bits = recomp_f32_lane(a) | 0x00400000u;
+    else if (b != b)
+        bits = recomp_f32_lane(b) | 0x00400000u;
+    return recomp_lane_f32(bits);
+}
+static inline double recomp_sse_nan(double r, double a, double b) {
+    if (r == r)
+        return r;
+    uint64_t bits = 0xfff8000000000000ull;
+    if (a != a)
+        bits = recomp_f64_bits(a) | 0x0008000000000000ull;
+    else if (b != b)
+        bits = recomp_f64_bits(b) | 0x0008000000000000ull;
+    return recomp_lanes_f64((uint32_t)bits, (uint32_t)(bits >> 32));
+}
+
+/* RSQRTSS/RSQRTPS and RCPSS/RCPPS are approximations good to 12 bits on the
+ * hardware; the exact value is within that, and the special cases agree:
+ * a zero gives an infinity of its sign, a negative a NaN. */
+static inline float recomp_sse_rsqrtf(float v) {
+    return 1.0f / recomp_sse_sqrtf(v);
+}
+static inline float recomp_sse_rcpf(float v) {
+    return 1.0f / v;
+}
+/* CVTSD2SI/CVTSS2SI round by MXCSR, which this kit leaves at its reset
+ * value (round to nearest even), and give integer indefinite when the value
+ * does not fit, as the truncating forms do. */
+static inline uint32_t recomp_sse_cvt_i32(double value) {
+    // Ties to even without consulting the host's rounding mode, which the
+    // x87 model may have changed for the guest's FPU control word.
+    double whole = round(value);
+    if (fabs(value - trunc(value)) == 0.5)
+        whole = 2.0 * round(value / 2.0);
+    if (!isfinite(whole) || whole < -2147483648.0 || whole > 2147483647.0)
+        return 0x80000000u;
+    return (uint32_t)(int32_t)whole;
+}
+
 /* COMISD/UCOMISD and their single-precision forms: the one place SSE writes
  * the guest's flags. Unordered - either operand a NaN - sets ZF, PF and CF
  * together, and the rest of EFLAGS is cleared either way. The difference
  * between the two forms is only which NaNs raise an exception, and this kit
  * raises none. */
-static inline void recomp_comis(X86 *c, double a, double b) {
+/* Inline: MSVC tests a float compare with UCOMISS, LAHF, TEST AH,mask, and a
+ * call each for the compare and the LAHF kept every flag in memory. */
+RECOMP_HOT_INLINE void recomp_comis(X86 *c, double a, double b) {
     c->eflags_of = c->eflags_af = c->eflags_sf = 0;
     if (a != a || b != b) {
         c->eflags_zf = c->eflags_pf = c->eflags_cf = 1;
@@ -433,6 +596,7 @@ void recomp_unknown_call(X86 *c, uint32_t target);
  * guest_call owns the live host return checkpoint and its guest stack range. */
 void recomp_callback_return(X86 *c);
 uint32_t recomp_callback_depth(void);
+const uint32_t *recomp_callback_depth_ptr(void);
 void recomp_callback_truncate(uint32_t depth);
 void recomp_callback_reset(X86 *c);
 /* DIV/IDIV with a zero divisor or a quotient that does not fit. */
@@ -525,18 +689,44 @@ int recomp_module_call(X86 *c, uint32_t target);
  * adapters that exchange a vtable method onto the guest stack before RET.
  * Delay-load adapters also RET into resolved import shims. Unknown returns
  * retain the existing EIP/host-return behaviour. */
-static inline void recomp_return(X86 *c) {
-    if (c->eip == GUEST_RETURN_SENTINEL) {
+/* Every RET asks whether EIP is a CALL continuation, and the answer is a
+ * binary search over a quarter of a million addresses. A RET almost always
+ * returns to one of a few hot call sites, so a direct-mapped cache of
+ * confirmed continuations answers first. Only yes is cached: the tables never
+ * lose an entry, so a cached yes stays true, and zero never matches. */
+#define RECOMP_CALL_RETURN_CACHE_BITS 14
+extern uint32_t recomp_call_return_cache[1u << RECOMP_CALL_RETURN_CACHE_BITS];
+static inline int recomp_is_any_call_return(uint32_t eip) {
+    uint32_t *slot =
+        &recomp_call_return_cache[(eip * 2654435761u) >> (32 - RECOMP_CALL_RETURN_CACHE_BITS)];
+    if (eip && __atomic_load_n(slot, __ATOMIC_RELAXED) == eip)
+        return 1;
+    if (!recomp_is_call_return(eip) && !recomp_module_is_call_return(eip))
+        return 0;
+    __atomic_store_n(slot, eip, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* recomp_return past its common cases: an uncached continuation, or a
+ * return to somewhere that is not one. */
+void recomp_return_slow(X86 *c);
+/* Every generated RET ends here. The common answer, a continuation already
+ * cached, is inline; an out-of-line copy per generated file cost a call on
+ * each return. */
+RECOMP_HOT_INLINE void recomp_return(X86 *c) {
+    if (RECOMP_UNLIKELY(c->eip == GUEST_RETURN_SENTINEL)) {
         recomp_callback_return(c);
         return;
     }
     if (recomp_resumable_stacks)
         return;
-    if (recomp_is_call_return(c->eip) || recomp_module_is_call_return(c->eip))
+    const uint32_t eip = c->eip;
+    if (eip &&
+        __atomic_load_n(
+            &recomp_call_return_cache[(eip * 2654435761u) >> (32 - RECOMP_CALL_RETURN_CACHE_BITS)],
+            __ATOMIC_RELAXED) == eip)
         return;
-    if ((c->eip >= GUEST_SHIM_BASE && c->eip < GUEST_SHIM_END) || recomp_index_of(c->eip) >= 0 ||
-        recomp_module_lookup(c->eip) >= 0)
-        recomp_call(c, c->eip);
+    recomp_return_slow(c);
 }
 
 /* --------------------------------------------------------------- flags */
@@ -557,6 +747,14 @@ static inline uint32_t x86_get_eflags(const X86 *c) {
     return (c->eflags_misc & ~X86_EFLAGS_SPLIT) | 0x00000002u /* reserved bit 1 reads as 1 */
            | (c->eflags_cf << 0) | (c->eflags_pf << 2) | (c->eflags_af << 4) | (c->eflags_zf << 6) |
            (c->eflags_sf << 7) | (c->eflags_df << 10) | (c->eflags_of << 11);
+}
+
+/* LAHF's byte: SF ZF 0 AF 0 PF 1 CF. Only these five fields, inline: it
+ * follows nearly every float compare, and building all of EFLAGS out of line
+ * there was a visible share of the main thread. */
+RECOMP_HOT_INLINE uint32_t x86_get_lahf(const X86 *c) {
+    return 0x02u | (c->eflags_cf << 0) | (c->eflags_pf << 2) | (c->eflags_af << 4) |
+           (c->eflags_zf << 6) | (c->eflags_sf << 7);
 }
 
 static inline void x86_set_eflags(X86 *c, uint32_t v) {
@@ -1135,8 +1333,33 @@ RECOMP_HOT_INLINE unsigned ftag_classify(double v) {
     return FTAG_VALID; /* NORMAL and SUBNORMAL */
 }
 
+/* fpu_tag holds only EMPTY or VALID per register: every x87 write would
+ * otherwise classify its result, about a third of the instructions of an
+ * FMUL. The full tag is derived from the value where software can see it
+ * (FNSTENV, FNSAVE), and a loaded tag word decides only empty or not, as on
+ * hardware. */
 RECOMP_HOT_INLINE unsigned ftag_of(const X86 *c, unsigned phys) {
     return (c->fpu_tag >> (2u * (phys & 7u))) & 3u;
+}
+/* Marks a register in use. */
+RECOMP_HOT_INLINE void ftag_fill(X86 *c, unsigned phys) {
+    c->fpu_tag = (uint16_t)(c->fpu_tag & ~(3u << (2u * (phys & 7u))));
+}
+static inline uint16_t x87_tag_word(const X86 *c) {
+    uint16_t word = 0;
+    for (unsigned phys = 0; phys < 8; ++phys) {
+        unsigned tag = ftag_of(c, phys) == FTAG_EMPTY ? FTAG_EMPTY : ftag_classify(c->st[phys]);
+        word = (uint16_t)(word | (tag << (2u * phys)));
+    }
+    return word;
+}
+/* A loaded tag word: anything but empty is recomputed from the value. */
+static inline uint16_t x87_tag_occupancy(uint16_t word) {
+    uint16_t empty = 0;
+    for (unsigned phys = 0; phys < 8; ++phys)
+        if (((word >> (2u * phys)) & 3u) == FTAG_EMPTY)
+            empty = (uint16_t)(empty | (3u << (2u * phys)));
+    return empty;
 }
 RECOMP_HOT_INLINE void ftag_put(X86 *c, unsigned phys, unsigned tag) {
     unsigned sh = 2u * (phys & 7u);
@@ -1150,9 +1373,8 @@ RECOMP_HOT_INLINE unsigned fempty(const X86 *c, unsigned i) {
 RECOMP_HOT_INLINE void fpush(X86 *c, double v) {
     c->fpu_top = (c->fpu_top - 1u) & 7u;
     c->st[c->fpu_top] = v;
-    c->st_bits[c->fpu_top] = 0;
-    c->st_exact[c->fpu_top] = 0;
-    ftag_put(c, c->fpu_top, ftag_classify(v));
+    c->st_exact[c->fpu_top] = 0; /* st_bits means something only when exact */
+    ftag_fill(c, c->fpu_top);
 }
 static inline void fpush_int(X86 *c, int64_t v) {
     fpush(c, (double)v);
@@ -1191,9 +1413,8 @@ RECOMP_HOT_INLINE void fdrop(X86 *c) {
 RECOMP_HOT_INLINE void fset(X86 *c, unsigned i, double v) {
     unsigned phys = (c->fpu_top + i) & 7u;
     c->st[phys] = v;
-    c->st_bits[phys] = 0;
     c->st_exact[phys] = 0;
-    ftag_put(c, phys, ftag_classify(v));
+    ftag_fill(c, phys);
 }
 
 /* Register moves preserve the integer representation as well as the tag. */
@@ -1421,7 +1642,7 @@ static inline void x87_finit(X86 *c) {
 static inline void x87_fnstenv(X86 *c, uint32_t a) {
     wr32(a, c->fpu_cw);
     wr32(a + 4, fstsw(c));
-    wr32(a + 8, c->fpu_tag);
+    wr32(a + 8, x87_tag_word(c));
     wr32(a + 12, 0);
     wr32(a + 16, 0);
     wr32(a + 20, 0);
@@ -1436,14 +1657,14 @@ static inline void x87_fldenv(X86 *c, uint32_t a) {
     x87_set_cw(c, rd16(a));
     c->fpu_top = (sw >> 11) & 7u;
     c->fpu_sw = (uint16_t)(sw & (uint16_t)~0x3800u);
-    c->fpu_tag = rd16(a + 8);
+    c->fpu_tag = x87_tag_occupancy(rd16(a + 8));
 }
 
 static inline void x87_fnsave(X86 *c, uint32_t a) {
     unsigned i;
     wr32(a, c->fpu_cw);
     wr32(a + 4, fstsw(c));
-    wr32(a + 8, c->fpu_tag);
+    wr32(a + 8, x87_tag_word(c));
     wr32(a + 12, 0);
     wr32(a + 16, 0);
     wr32(a + 20, 0);
@@ -1464,7 +1685,7 @@ static inline void x87_frstor(X86 *c, uint32_t a) {
     c->fpu_sw = (uint16_t)(sw & (uint16_t)~0x3800u);
     for (i = 0; i < 8; i++)
         fset(c, i, rdf80(a + 28 + 10 * i));
-    c->fpu_tag = rd16(a + 8);
+    c->fpu_tag = x87_tag_occupancy(rd16(a + 8));
 }
 
 /* FST/FSTP to a float, rounded per RC.  The host conversion rounds to

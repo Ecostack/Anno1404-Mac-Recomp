@@ -1,6 +1,7 @@
 #include "thunks.h"
 #include "imports.h"
 #include "loader.h"
+#include "memory.h"
 #include <stdio.h>
 
 extern "C" __attribute__((weak)) int recomp_thunk_target_kind(uint32_t) {
@@ -14,8 +15,10 @@ bool thunk_bytes(uint32_t at, uint32_t size) {
         return false;
     if (loader_in_image(at) || loader_in_image(at + size - 1))
         return false;
-    return (at >= HEAP_BASE && at < HEAP_LIMIT && size <= HEAP_LIMIT - at) ||
-           (at >= STACK_LIMIT && at < STACK_TOP && size <= STACK_TOP - at);
+    for (const HeapRegion &r : heap_regions())
+        if (at >= r.base && at < r.end && size <= r.end - at)
+            return true;
+    return at >= STACK_LIMIT && at < STACK_TOP && size <= STACK_TOP - at;
 }
 struct StackWrite {
     uint32_t at, old;

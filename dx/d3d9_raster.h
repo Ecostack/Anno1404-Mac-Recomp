@@ -48,3 +48,6 @@ struct D9SurfaceInfo {
 };
 bool d9_surface_info(uint32_t surface_id, D9SurfaceInfo *out);
 uint32_t d9_texture_level0(uint32_t texture_id);
+
+// Decode supported D3D9 surface bytes into top-down RGBA8, with bounded pitch/size.
+bool d9_decode_image(const D9SurfaceInfo &surface, std::vector<uint8_t> &rgba);

@@ -72,7 +72,9 @@ class BuildPyTests(unittest.TestCase):
 
     def test_build_root_follows_an_external_game_dir(self):
         self.assertEqual(build_py.build_root_for(build_py.ROOT / "games/stub"), build_py.ROOT / "build")
-        self.assertEqual(build_py.build_root_for(Path("/tmp/populous-recomp")), Path("/tmp/populous-recomp/build"))
+        # build_root_for resolves the path, and macOS's /tmp is a link to /private/tmp.
+        self.assertEqual(build_py.build_root_for(Path("/tmp/populous-recomp")),
+                         Path("/tmp/populous-recomp").resolve() / "build")
         self.assertEqual(build_py.build_dir_for(Path("/tmp/pr/build"), "macos"), Path("/tmp/pr/build/cmake/macos"))
 
     def test_configure_passes_the_build_dir_and_the_cache_paths(self):

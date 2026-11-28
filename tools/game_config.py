@@ -56,6 +56,7 @@ BUTTON_TARGET_RE = re.compile(
     r"action:(settings|system_keyboard|edit_layout)|none)$")
 HEAP_END = 0x0e000000        # runtime/x86.h GUEST_HEAP_END; the mods' heap starts there
 GUEST_SIZE_DEFAULT = 0x10000000   # runtime/x86.h GUEST_SIZE: the arena, 256 MB unless a module needs more
+GUEST_SIZE_MAX = 0xf0000000       # runtime/x86.h GUEST_ARENA_MAX: above it are the runtime's tokens
 AUX_REQUIRED_KEYS = ("name", "path", "sha256", "base", "size")
 
 
@@ -152,7 +153,55 @@ def load(game_dir):
         raise ValueError("%s: missing [game] keys: %s" % (source, ", ".join(missing)))
     game["heap_base"] = validate_heap_base(int(game.get("heap_base", HEAP_BASE_DEFAULT)))
     windows_version(game.setdefault("windows_version", "4.10"))
+    # The guest's timer tick for Sleep: 0 wakes sleepers exactly on time; a
+    # game that polls with Sleep(1) and never calls timeBeginPeriod wants
+    # Windows' 15.625 ms.
+    tick = game.setdefault("timer_resolution_ms", 0)
+    if isinstance(tick, bool) or not isinstance(tick, (int, float)) or not 0 <= tick <= 1000:
+        raise ValueError("%s: [game] timer_resolution_ms must be 0 to 1000" % source)
+    # Guest functions that run without the baton on their worker thread
+    # (kernel32.cpp, sched_detach): code that shares data with other threads
+    # only through imports and LOCK-prefixed instructions, as it would have
+    # to on a multi-core Windows machine. Empty runs every guest thread in turn.
+    parallel = game.setdefault("parallel_entries", [])
+    if not isinstance(parallel, list) or not all(
+            isinstance(a, int) and not isinstance(a, bool) and 0 < a < 2**32 for a in parallel):
+        raise ValueError("%s: [game] parallel_entries must be a list of addresses" % source)
+    # "parallel": guest threads run at once and hold the baton only for
+    # imports (kernel32.cpp, parallel_threads); "cooperative" runs them in
+    # turn. RECOMP_THREADING overrides it.
+    threading = game.setdefault("threading", "cooperative")
+    if threading not in ("cooperative", "parallel"):
+        raise ValueError('%s: [game] threading must be "cooperative" or "parallel"' % source)
+    # How long the main thread's Sleep(1) lasts, in microseconds. A game loop
+    # that sleeps a millisecond every frame to share one core gains nothing
+    # from it once its threads run in parallel; 0 (the default) keeps the
+    # full millisecond.
+    # Auxiliary modules CPUID tells about SSE (by DLL name). Granny picks an
+    # SSE skinning path that is faster and safe for several threads at once;
+    # the game itself keeps seeing a CPU without it.
+    sse = game.setdefault("sse_modules", [])
+    if not isinstance(sse, list) or not all(isinstance(n, str) and n for n in sse):
+        raise ValueError("%s: [game] sse_modules must be a list of module names" % source)
+    sleep1 = game.setdefault("main_sleep1_us", 0)
+    if isinstance(sleep1, bool) or not isinstance(sleep1, int) or not 0 <= sleep1 <= 1000:
+        raise ValueError("%s: [game] main_sleep1_us must be an integer 0 to 1000" % source)
+    if not isinstance(game.setdefault("d3d9_deferred", False), bool):
+        raise ValueError("%s: [game] d3d9_deferred must be true or false" % source)
+    processors = game.setdefault("processors", 1)
+    if isinstance(processors, bool) or not isinstance(processors, int) or not 1 <= processors <= 32:
+        raise ValueError("%s: [game] processors must be 1 to 32" % source)
+    for dll, names in cfg.get("imports", {}).get("stubs", {}).items():
+        if not isinstance(names, dict) or any(
+                isinstance(argc, bool) or not isinstance(argc, int) or not 0 <= argc <= 16
+                for argc in names.values()):
+            raise ValueError("%s: [imports.stubs.%s] maps export names to stack argument counts"
+                             % (source, dll))
     translate = cfg.setdefault("translate", {})
+    liveness = translate.setdefault("flag_liveness", "straight")
+    if liveness not in ("straight", "cfg", "cfg-ret"):
+        raise ValueError('%s: [translate] flag_liveness must be "straight", "cfg" or "cfg-ret"'
+                         % source)
     resumable = translate.setdefault("resumable_stacks", False)
     if not isinstance(resumable, bool):
         raise ValueError("%s: [translate] resumable_stacks must be a boolean" % source)
@@ -164,6 +213,13 @@ def load(game_dir):
         raise ValueError("%s: [media] cd_tracks must be a list of strings" % source)
     cfg.setdefault("hooks", {})
     cfg.setdefault("bundle", {}).setdefault("exclude", [])
+    modes = game.setdefault("display_modes", [])
+    if not isinstance(modes, list) or not all(
+            isinstance(m, list) and len(m) == 2 and all(type(v) is int and v > 0 for v in m) for m in modes):
+        raise ValueError("%s: [game] display_modes must be a list of [width, height]" % source)
+    seed = cfg.setdefault("profile", {}).setdefault("seed", {})
+    if not isinstance(seed, dict) or not all(isinstance(v, str) for v in seed.values()):
+        raise ValueError("%s: [profile.seed] must map profile paths to file contents" % source)
     touch = cfg.setdefault("touch", {})
     touch.setdefault("keypad", "auto")
     if touch["keypad"] not in ("auto", "hidden"):
@@ -231,9 +287,9 @@ def load_aux_modules(cfg, game_dir, source):
     module; the default arena is 0x10000000."""
     game = cfg["game"]
     guest_size = int(game.setdefault("guest_size", GUEST_SIZE_DEFAULT))
-    if guest_size % 0x1000 or guest_size < GUEST_SIZE_DEFAULT:
-        raise ValueError("%s: [game] guest_size %#x must be page aligned and at least %#x"
-                         % (source, guest_size, GUEST_SIZE_DEFAULT))
+    if guest_size % 0x1000 or not GUEST_SIZE_DEFAULT <= guest_size <= GUEST_SIZE_MAX:
+        raise ValueError("%s: [game] guest_size %#x must be page aligned, %#x to %#x"
+                         % (source, guest_size, GUEST_SIZE_DEFAULT, GUEST_SIZE_MAX))
     game["guest_size"] = guest_size
     modules = []
     for key, entry in sorted(cfg.get("modules", {}).get("aux", {}).items()):

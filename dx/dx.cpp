@@ -573,6 +573,8 @@ static void file_audio_frame_pump(X86 *c) {
     mf_frame_pump(c);
 }
 
+void d3d9_queue_init();
+
 void dx_register_shims() {
     // Installed before the tables so a failure during registration itself,
     // and every failure afterwards, is named rather than silent.
@@ -618,6 +620,7 @@ void dx_register_shims() {
     host_set_frame_pump(ddraw_frame_pump);
     host_set_frame_pump(qmixer_frame_pump);
     host_set_frame_pump(file_audio_frame_pump);
+    d3d9_queue_init();
 }
 
 void dx_reset() {

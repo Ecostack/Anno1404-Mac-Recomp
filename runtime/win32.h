@@ -77,6 +77,14 @@ void win32_uncover_display(X86 *c, uint32_t hwnd);
 void sched_atomic_enter(uint32_t esp);
 void sched_atomic_leave();
 void sched_atomic_unwind_to_esp(uint32_t esp);
+// A parallel stretch: the calling worker gives up the baton and keeps running
+// guest code beside whoever takes it (false when it may not: the main thread,
+// an atomic stretch, or no baton held); sched_attach waits for it back.
+// imports_dispatch takes it back around each import.
+bool sched_detach();
+void sched_attach();
+bool sched_thread_detached();
+bool sched_thread_is_main(); // the process's first guest thread
 // A window with no parent: a program's own top-level window.
 bool win32_top_level(uint32_t hwnd);
 extern "C" bool ddraw_enum_display_mode(uint32_t index, uint32_t *w, uint32_t *h, uint32_t *bpp);
@@ -272,6 +280,8 @@ void sched_run_checkpoint();
 // The host may pin it so a frame sees a stable time.
 // ---------------------------------------------------------------------------
 uint32_t host_millis();
+// host_millis extrapolated from its last reading; safe without the baton.
+uint32_t host_millis_free();
 void host_set_time_source(uint32_t (*fn)());
 // What that clock IS, in the host's own words, for whatever has to record what
 // a run ran on. Installing a time source is not the same as pinning one - the
@@ -390,6 +400,9 @@ bool host_messages_pending();
 // Blocks the calling guest thread for `ms` and lets the other guest threads
 // run. GetMessageA uses it so waiting for a message is a real wait.
 void guest_sleep_ms(uint32_t ms);
+// The same for a span finer than a millisecond, such as the time to the next
+// display refresh. Nothing to wait for when it is not positive.
+void guest_sleep_seconds(double seconds);
 // WaitForMultipleObjects for the calling guest thread: WAIT_OBJECT_0 + i,
 // WAIT_ABANDONED_0 + i, WAIT_TIMEOUT (0x102) or WAIT_FAILED. A zero timeout
 // answers from the current state, taking what it reports as Windows does.
@@ -452,10 +465,16 @@ void guest_event_signal_from_host(uint32_t handle);
 // wakes it at once.
 // ---------------------------------------------------------------------------
 void host_set_idle_waiter(int (*fn)(double seconds));
+// Makes a running idle waiter return early; callable from any thread.
+void host_set_idle_wake(void (*fn)());
 // Called when a window goes from hidden to visible, which is the transition a
 // window manager reacts to: it is when activation, focus and the first paint
 // happen. Not called for a window that was already visible.
 void host_set_window_shown_callback(void (*fn)(uint32_t hwnd));
+// A guest foreground request may arrive on a worker. Hosts queue it and ask
+// their OS window to activate on the main thread; actual events report focus.
+void host_set_window_activation_callback(void (*fn)(uint32_t hwnd));
+void host_request_window_activation(uint32_t hwnd);
 bool host_window_visible(uint32_t hwnd);
 
 // ---------------------------------------------------------------------------

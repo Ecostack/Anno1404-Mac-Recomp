@@ -3,6 +3,7 @@
 // and WGSL (d3d9_wgsl.h). One walk over the decoded program writes each
 // language; they differ in spelling, which the Lang switches below choose.
 #include "d3d9_glsl.h"
+#include "../platform/os.h"
 #include "d3d9_msl.h"
 #include "d3d9_wgsl.h"
 
@@ -46,6 +47,17 @@ static inline float4 d9_nrm(float4 a) {
     float l = length(a.xyz);
     return l > 0.0 ? a / l : float4(0.0);
 }
+// Direct3D 9's shader arithmetic: a product with a zero factor is zero even
+// when the other is infinite (IEEE gives NaN), log(0) is -FLT_MAX and 1/0 is
+// FLT_MAX. Shader model 2/3 code leans on it: a shadow or alpha term of 0
+// times an infinity must blank out, not paint the pixel with a NaN colour.
+static inline float4 d9_mul(float4 a, float4 b) {
+    float4 r = a * b;
+    return select(r, float4(0.0), isnan(r));
+}
+static inline float d9_dot2(float4 a, float4 b) { float4 m = d9_mul(a, b); return m.x + m.y; }
+static inline float d9_dot3(float4 a, float4 b) { float4 m = d9_mul(a, b); return m.x + m.y + m.z; }
+static inline float d9_dot4(float4 a, float4 b) { float4 m = d9_mul(a, b); return m.x + m.y + m.z + m.w; }
 static inline bool d9_cmp(int f, float a, float b) {
     switch (f) {
     case 1: return false;
@@ -74,6 +86,13 @@ vec4 d9_nrm(vec4 a) {
     return l > 0.0 ? a / l : vec4(0.0);
 }
 vec4 d9_round(vec4 v) { return sign(v) * floor(abs(v) + 0.5); }
+vec4 d9_mul(vec4 a, vec4 b) {
+    vec4 r = a * b;
+    return mix(r, vec4(0.0), isnan(r));
+}
+float d9_dot2(vec4 a, vec4 b) { vec4 m = d9_mul(a, b); return m.x + m.y; }
+float d9_dot3(vec4 a, vec4 b) { vec4 m = d9_mul(a, b); return m.x + m.y + m.z; }
+float d9_dot4(vec4 a, vec4 b) { vec4 m = d9_mul(a, b); return m.x + m.y + m.z + m.w; }
 bool d9_cmp(int f, float a, float b) {
     switch (f) {
     case 1: return false;
@@ -105,6 +124,13 @@ fn d9_nrm(a: vec4f) -> vec4f {
 }
 fn d9_round(v: vec4f) -> vec4f { return sign(v) * floor(abs(v) + 0.5); }
 fn d9_alpha(v: vec4f) -> vec4f { return vec4f(0.0, 0.0, 0.0, v.r); }
+fn d9_mul(a: vec4f, b: vec4f) -> vec4f {
+    let r = a * b;
+    return select(r, vec4f(0.0), r != r);
+}
+fn d9_dot2(a: vec4f, b: vec4f) -> f32 { let m = d9_mul(a, b); return m.x + m.y; }
+fn d9_dot3(a: vec4f, b: vec4f) -> f32 { let m = d9_mul(a, b); return m.x + m.y + m.z; }
+fn d9_dot4(a: vec4f, b: vec4f) -> f32 { let m = d9_mul(a, b); return m.x + m.y + m.z + m.w; }
 fn d9_cmp(f: i32, a: f32, b: f32) -> bool {
     switch (f) {
         case 1: { return false; }
@@ -461,8 +487,8 @@ struct Gen {
         const std::string n = std::to_string(stage);
         std::string c = projected ? "(" + coord + " / (" + coord + ").w)" : coord;
         if (is_depth(stage))
-            return wgsl() ? "d9_shadow(tx" + n + ", sm" + n + ", " + c + ")"
-                          : "d9_shadow(tx" + n + ", " + c + ")";
+            return glsl() ? "d9_shadow(tx" + n + ", " + c + ")"
+                          : "d9_shadow(tx" + n + ", sm" + n + ", " + c + ")";
         std::string lookup = kind_of(stage) == S_CUBE ? "(" + c + ").xyz" : "(" + c + ").xy";
         if (wgsl()) {
             std::string s = lod ? "textureSampleLevel(tx" + n + ", sm" + n + ", " + lookup + ", (" +
@@ -510,8 +536,7 @@ struct Gen {
             Src m = in.src[1];
             m.index += (uint32_t)row;
             std::string line = src(m);
-            v += cols == 4 ? "dot(" + a + ", " + line + ")"
-                           : "dot((" + a + ").xyz, (" + line + ").xyz)";
+            v += (cols == 4 ? "d9_dot4(" : "d9_dot3(") + a + ", " + line + ")";
         }
         v += ")";
         write(in.dst, v);
@@ -537,10 +562,10 @@ struct Gen {
             write(in.dst, S(0) + " - " + S(1));
             return;
         case OP_MUL:
-            write(in.dst, S(0) + " * " + S(1));
+            write(in.dst, "d9_mul(" + S(0) + ", " + S(1) + ")");
             return;
         case OP_MAD:
-            write(in.dst, S(0) + " * " + S(1) + " + " + S(2));
+            write(in.dst, "d9_mul(" + S(0) + ", " + S(1) + ") + " + S(2));
             return;
         case OP_MIN:
             write(in.dst, "min(" + S(0) + ", " + S(1) + ")");
@@ -555,23 +580,34 @@ struct Gen {
             write(in.dst, choose(F4 + "(0.0)", F4 + "(1.0)", S(0), ">=", S(1)));
             return;
         case OP_DP3:
-            write(in.dst, F4 + "(dot((" + S(0) + ").xyz, (" + S(1) + ").xyz))");
+            write(in.dst, F4 + "(d9_dot3(" + S(0) + ", " + S(1) + "))");
             return;
         case OP_DP4:
-            write(in.dst, F4 + "(dot(" + S(0) + ", " + S(1) + "))");
+            write(in.dst, F4 + "(d9_dot4(" + S(0) + ", " + S(1) + "))");
             return;
         case OP_DP2ADD:
-            write(in.dst, F4 + "(dot((" + S(0) + ").xy, (" + S(1) + ").xy) + (" + S(2) + ").x)");
+            write(in.dst, F4 + "(d9_dot2(" + S(0) + ", " + S(1) + ") + (" + S(2) + ").x)");
             return;
+        case OP_DSX:
+        case OP_DSY: {
+            // All three languages, like Direct3D, measure y down the window.
+            const bool x = in.op == OP_DSX;
+            const char *fn = glsl()   ? (x ? "dFdx(" : "dFdy(")
+                             : wgsl() ? (x ? "dpdx(" : "dpdy(")
+                                      : (x ? "dfdx(" : "dfdy(");
+            write(in.dst, std::string(fn) + S(0) + ")");
+            return;
+        }
         case OP_RCP:
-            write(in.dst, F4 + "(1.0 / (" + S(0) + ").x)");
+            // 1/0 is FLT_MAX, of the zero's sign.
+            write(in.dst, F4 + "(clamp(1.0 / (" + S(0) + ").x, -3.402823466e38, 3.402823466e38))");
             return;
         case OP_RSQ:
             write(in.dst, F4 +
-                              (glsl()   ? "(inversesqrt(abs(("
-                               : wgsl() ? "(inverseSqrt(abs(("
-                                        : "(rsqrt(abs((") +
-                              S(0) + ").x)))");
+                              (glsl()   ? "(min(inversesqrt(abs(("
+                               : wgsl() ? "(min(inverseSqrt(abs(("
+                                        : "(min(rsqrt(abs((") +
+                              S(0) + ").x)), 3.402823466e38))");
             return;
         case OP_FRC:
             write(in.dst, "fract(" + S(0) + ")");
@@ -585,7 +621,7 @@ struct Gen {
             return;
         case OP_LOG:
         case OP_LOGP:
-            write(in.dst, F4 + "(log2(abs((" + S(0) + ").x)))");
+            write(in.dst, F4 + "(max(log2(abs((" + S(0) + ").x)), -3.402823466e38))");
             return;
         case OP_POW:
             write(in.dst, F4 + "(pow(abs((" + S(0) + ").x), (" + S(1) + ").x))");
@@ -600,7 +636,8 @@ struct Gen {
             write(in.dst, "sign(" + S(0) + ")");
             return;
         case OP_LRP:
-            write(in.dst, "mix(" + S(2) + ", " + S(1) + ", " + S(0) + ")");
+            // lrp: src2 + src0 * (src1 - src2), with the D3D9 product.
+            write(in.dst, S(2) + " + d9_mul(" + S(0) + ", " + S(1) + " - " + S(2) + ")");
             return;
         case OP_CMP:
             write(in.dst, choose(S(2), S(1), S(0), ">=", splat("0.0")));
@@ -855,7 +892,15 @@ bool vertex_source(const Program &p, std::string *out, std::string *why) {
         s += "    float4 v0 [[attribute(0)]];\n";
     s += "};\n";
     s += "vertex D9V2F vs_main(D9VIn vin [[stage_in]], constant float4 *c [[buffer(16)]],\n"
-         "                     constant D9VSParams &P [[buffer(17)]]) {\n"
+         "                     constant D9VSParams &P [[buffer(17)]]";
+    // vs_3_0 texldl: the vertex samplers, numbered from 0 in the vertex
+    // stage's own texture and sampler tables.
+    for (uint32_t st : g.stages)
+        s += ",\n                     " +
+             std::string(g.kind_of(st) == S_CUBE ? "texturecube<float>" : "texture2d<float>") +
+             " tx" + std::to_string(st) + " [[texture(" + std::to_string(st) + ")]], sampler sm" +
+             std::to_string(st) + " [[sampler(" + std::to_string(st) + ")]]";
+    s += ") {\n"
          "    float4 r[32] = {};\n"
          "    float4 a0 = float4(0.0);\n"
          "    int aL = 0;\n"
@@ -870,6 +915,7 @@ bool vertex_source(const Program &p, std::string *out, std::string *why) {
     s += "    D9V2F o;\n"
          "    o.pos = opos;\n"
          "    o.pos.xy += P.halfpix.xy * opos.w;\n"
+         "    o.pos.z += P.halfpix.z * opos.w;\n"
          "    o.d0 = " +
          std::string(p.major >= 3 ? "od[0]" : "saturate(od[0])") +
          ";\n"
@@ -901,11 +947,16 @@ bool pixel_source(const Program &p, const PixelVariant &v, std::string *out, std
     for (uint32_t st : g.stages)
         shadow |= g.is_depth(st);
     if (shadow)
-        s += "constexpr sampler d9_shadow_sampler(coord::normalized, address::clamp_to_edge, "
-             "filter::linear,\n"
-             "                                    compare_func::less_equal);\n"
-             "static float4 d9_shadow(depth2d<float> t, float4 c) {\n"
-             "    float r = t.sample_compare(d9_shadow_sampler, c.xy, saturate(c.z), level(0));\n"
+        // The stage's own sampler, which the device gives a less-equal
+        // comparison, so the game's addressing and border colour apply
+        // outside the shadow map as on Direct3D. A fixed clamp-to-edge
+        // sampler smeared the map's edge texels across everything outside.
+        s += "static float4 d9_shadow(depth2d<float> t, sampler sm, float4 c) {\n" +
+             // RECOMP_D3D9_NO_SHADOW=1: every lookup is lit, to tell a wrong
+             // shadow term from a wrong surface.
+             std::string(recomp_env("D3D9_NO_SHADOW") ? "    float r = 1.0;\n"
+                                                      : "    float r = t.sample_compare(sm, c.xy, "
+                                                        "saturate(c.z), level(0));\n") +
              "    return float4(r, r, r, 1.0);\n"
              "}\n";
     bool depth = g.writes_depth;
@@ -1057,6 +1108,7 @@ bool vertex_source(const d9sh::Program &p, std::string *out, std::string *why) {
     s += g.body;
     s += "    gl_Position = opos;\n"
          "    gl_Position.xy += P.halfpix.xy * opos.w;\n"
+         "    gl_Position.z += P.halfpix.z * opos.w;\n"
          "    gl_PointSize = 1.0;\n"
          "    o_d0 = " +
          std::string(p.major >= 3 ? "od[0]" : "clamp(od[0], 0.0, 1.0)") +
@@ -1200,7 +1252,8 @@ bool vertex_source(const d9sh::Program &p, std::string *out, std::string *why) {
     }
     s += g.body;
     s += "    var o: V2F;\n"
-         "    o.pos = vec4f(opos.xy + P.halfpix.xy * opos.w, opos.zw);\n"
+         "    o.pos = vec4f(opos.xy + P.halfpix.xy * opos.w, opos.z + P.halfpix.z * opos.w, "
+         "opos.w);\n"
          "    o.d0 = " +
          std::string(p.major >= 3 ? "od[0]" : "saturate(od[0])") +
          ";\n"

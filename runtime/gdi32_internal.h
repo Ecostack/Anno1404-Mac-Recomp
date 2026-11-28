@@ -65,6 +65,10 @@ void fill(uint32_t dc, Rect r, uint32_t pixel);
 void line(uint32_t dc, int32_t x, int32_t y, int32_t x1, int32_t y1);
 void register_draw();
 void register_text();
+// GetTextMetricsA for a DC whose font is a TrueType face: the same metrics
+// GetTextMetricsW reports, in TEXTMETRICA's layout. False leaves it to the
+// fixed answer for the bitmap cells.
+bool text_metrics_a(uint32_t dc, uint32_t out);
 uint32_t draw_text(uint32_t dc, uint32_t text, uint32_t count, uint32_t rect, uint32_t flags);
 } // namespace gdi
 uint32_t gdi_window_dc(uint32_t window);

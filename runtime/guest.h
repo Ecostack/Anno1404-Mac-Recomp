@@ -74,7 +74,14 @@ uint32_t gm_put_wstr(uint32_t a, const std::string &s, uint32_t cap);
 // Logging. RECOMP_LOG=0 silences everything, 1 (default) prints warnings and
 // one-shot notices, 2 traces every import call and its returned EAX.
 // ---------------------------------------------------------------------------
-int log_level();
+// RECOMP_LOG's level, read once. Inline: LOGV checks it on hot paths (every
+// SEH-framed call), where a call each time showed in profiles.
+extern int g_log_level; // -1 until first read
+int log_level_slow();
+inline int log_level() {
+    const int l = g_log_level;
+    return l >= 0 ? l : log_level_slow();
+}
 void log_msg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 // Logs at most once for a given key. Returns true the first time.
 bool log_once(const char *key, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

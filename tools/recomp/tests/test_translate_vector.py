@@ -23,3 +23,22 @@ def test_the_vector_rule_names_ymm_registers_and_ymmword_operands():
     assert T.is_vector_insn("VMOVUPS", ["YMM1", "ymmword ptr [EAX]"])
     assert T.is_vector_insn("VPXOR", ["YMM0", "YMM0", "YMM0"])
     assert not T.is_vector_insn("MOV", ["EAX", "dword ptr [EBX]"])
+
+
+def test_recovery_spells_a_sixteen_byte_operand_as_xmmword():
+    """A block recovered from the PE, outside the listing, is decoded by
+    capstone and spelled in the listing grammar. Granny's SSE routine (its
+    CPU dispatch stores the address, nothing calls it directly) starts with
+    MOVUPS from memory; with no spelling for 16 bytes the whole function was
+    abandoned, and the jump through the dispatch slot found no block."""
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_32
+    image = object.__new__(T.Image)
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    code = bytes.fromhex("0f 10 00 0f 28 f0 0f 18 01".replace(" ", ""))
+    insns = [T.Image.to_insn(image, ci) for ci in md.disasm(code, 0x50019eff)]
+    assert [(i.mnem, i.ops) for i in insns] == [
+        ("MOVUPS", ["XMM0", "xmmword ptr [EAX]"]),
+        ("MOVAPS", ["XMM6", "XMM0"]),
+        ("PREFETCHNTA", ["byte ptr [ECX]"]),
+    ]

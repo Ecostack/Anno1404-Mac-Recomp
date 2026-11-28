@@ -232,3 +232,42 @@ def test_negated_index_after_a_guard_reads_downwards():
     entries[1] = GARBAGE
     targets, _ = decode(lines, table(entries))
     assert targets == [FN + 0x20 + 0x10 * k for k in range(8)]
+
+
+@pytest.mark.parametrize("delta", [0x12000, -0x12000])
+def test_bounded_table_recovers_distant_executable_target_before_strict_validation(delta):
+    """A bounded switch may reach code beyond 64 KiB or before its entry.
+
+    Discovery must request those instructions first. The final pass still
+    refuses a target until recovery establishes its instruction boundary.
+    """
+    target = FN + delta
+    insns = T.parse_listing_text(
+        "%08x  CMP EAX,0x0\n%08x  JA 0x%x\n"
+        "%08x  JMP dword ptr [EAX*0x4 + 0x%x]\n%08x  RET\n"
+        % (FN, FN + 3, FN + 0x10, FN + 5, TABLE, FN + 0x10))
+    fn = T.Function(FN, "distant_switch", 0x11, insns)
+    image = FakeImage([i.addr for i in insns] + [target], {TABLE: target})
+    fn.measure(image)
+    tr = T.Translator(image, {FN}, Opts())
+    tr.prepare(fn, strict=False)
+    assert tr.unlisted_targets == {target}
+    assert tr.jumptables[(FN, FN + 5)] == [target]
+    with pytest.raises(T.TranslateError, match="not an instruction boundary"):
+        tr.prepare(fn, strict=True)
+    tr.all_insn_addrs.add(target)
+    tr.prepare(fn, strict=True)
+
+
+def test_bounded_table_does_not_request_nonexecutable_data_as_code():
+    insns = T.parse_listing_text(
+        "%08x  CMP EAX,0x0\n%08x  JA 0x%x\n"
+        "%08x  JMP dword ptr [EAX*0x4 + 0x%x]\n%08x  RET\n"
+        % (FN, FN + 3, FN + 0x10, FN + 5, TABLE, FN + 0x10))
+    fn = T.Function(FN, "invalid_switch", 0x11, insns)
+    image = FakeImage([i.addr for i in insns], {TABLE: FN + 0x100})
+    fn.measure(image)
+    tr = T.Translator(image, {FN}, Opts())
+    with pytest.raises(T.TranslateError, match="not an instruction boundary"):
+        tr.prepare(fn, strict=False)
+    assert not tr.unlisted_targets

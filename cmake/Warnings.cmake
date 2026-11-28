@@ -11,6 +11,19 @@ function(pop_optimize target level)
   target_compile_options(${target} PRIVATE $<$<NOT:$<CONFIG:Debug>>:-O${level}>)
 endfunction()
 
+# RECOMP_PGO=generate builds what players run with profile counters, and a path
+# to a merged .profdata builds it from such a profile. Empty leaves it out.
+set(RECOMP_PGO "" CACHE STRING "generate, or a merged .profdata to optimize with")
+function(pop_pgo target)
+  if(RECOMP_PGO STREQUAL "generate")
+    target_compile_options(${target} PRIVATE -fprofile-generate)
+    target_link_options(${target} INTERFACE -fprofile-generate)
+  elseif(RECOMP_PGO)
+    target_compile_options(${target} PRIVATE -fprofile-use=${RECOMP_PGO}
+      -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+  endif()
+endfunction()
+
 # Every test executable registers here so `check_binaries` builds exactly the
 # suite this platform has; tools/test.py --compile-only builds that target.
 function(pop_test_binary target)

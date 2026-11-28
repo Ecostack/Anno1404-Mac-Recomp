@@ -23,11 +23,15 @@
 #include "../platform/os.h"
 
 #include <setjmp.h>
+#include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
+#include <deque>
+#include <thread>
+#include <shared_mutex>
 #include <map>
 #include <chrono>
 #include <condition_variable>
@@ -57,6 +61,9 @@ static const uint32_t FILE_ATTRIBUTE_DIRECTORY_ = 0x010;
 static const uint32_t FILE_ATTRIBUTE_ARCHIVE_ = 0x020;
 static const uint32_t FILE_ATTRIBUTE_NORMAL_ = 0x080;
 
+bool parallel_threads(); // parallel threads mode, defined with the scheduler
+void parallel_main_blocked_locked(double seconds, const char *why); // RECOMP_PARALLEL_STATS
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -66,7 +73,7 @@ namespace {
 std::string g_game_dir =
     std::string(RECOMP_DEVELOPER_EXE).substr(0, std::string(RECOMP_DEVELOPER_EXE).rfind('/'));
 std::string g_cur_dir = RECOMP_GUEST_ROOT;
-uint32_t g_last_error = 0;
+__thread uint32_t g_last_error = 0; // per guest thread, as in the TEB
 jmp_buf g_exit_jmp;
 bool g_exit_jmp_valid = false;
 bool g_exited = false;
@@ -150,20 +157,31 @@ std::map<uint32_t, HObj> &handles() {
     return m;
 }
 uint32_t g_next_handle = 0x00010004;
+// Changes to the table take this exclusively and lookups share it, so a
+// thread without the baton (parallel threads mode) can look a handle up while
+// the baton holder creates or closes another. Entries do not move.
+std::shared_mutex g_handles_m;
 
 uint32_t handle_new(HKind kind) {
+    std::unique_lock<std::shared_mutex> hold(g_handles_m);
     uint32_t h = g_next_handle;
     g_next_handle += 4;
     handles()[h].kind = kind;
     return h;
 }
+void handle_erase(uint32_t h) {
+    std::unique_lock<std::shared_mutex> hold(g_handles_m);
+    handles().erase(h);
+}
 HObj *handle_get(uint32_t h, HKind kind) {
+    std::shared_lock<std::shared_mutex> hold(g_handles_m);
     auto it = handles().find(h);
     if (it == handles().end() || it->second.kind != kind)
         return nullptr;
     return &it->second;
 }
 HObj *handle_any(uint32_t h) {
+    std::shared_lock<std::shared_mutex> hold(g_handles_m);
     auto it = handles().find(h);
     return it == handles().end() ? nullptr : &it->second;
 }
@@ -209,6 +227,7 @@ void sched_enter_critsec(uint32_t cs);
 bool sched_try_critsec(uint32_t cs);
 void sched_leave_critsec(uint32_t cs);
 void sched_wake_all();
+void sched_wake_handle(uint32_t h);
 
 struct VmRegion {
     uint32_t size = 0;
@@ -224,7 +243,7 @@ std::map<std::string, uint32_t> &modules() {
     static std::map<std::string, uint32_t> m;
     return m;
 }
-uint32_t g_next_module = 0x60000000;
+uint32_t g_next_module = GUEST_MODULE_TOKENS;
 
 std::string lower(std::string s) {
     for (char &ch : s)
@@ -501,15 +520,18 @@ bool win32_reset_event(uint32_t handle) {
 
 namespace {
 void pulse_event(HObj *o); // with the scheduler, below
+void sched_wake_handle(uint32_t h);
 } // namespace
 bool win32_signal_event(uint32_t handle, bool pulse) {
     HObj *o = handle_get(handle, H_EVENT);
     if (!o)
         return false;
-    if (pulse)
+    if (pulse) {
         pulse_event(o);
-    else
+    } else {
         o->signalled = true;
+        sched_wake_handle(handle);
+    }
     return true;
 }
 
@@ -540,6 +562,8 @@ uint32_t loader_tls_block_for_thread(uint32_t tls_array) {
 
 void win32_init(const std::string &game_dir) {
     kernel32_wide_reset();
+    imagehlp_reset();
+    crypto_reset();
     g_game_dir = game_dir.empty() ? std::string(".") : game_dir;
     g_cur_dir = RECOMP_GUEST_ROOT;
     g_last_error = 0;
@@ -550,7 +574,10 @@ void win32_init(const std::string &game_dir) {
     g_envblockw_addr = 0;
     for (uint32_t i = 0; i < TLS_SLOTS; ++i)
         g_tls_used[i] = false;
-    handles().clear();
+    {
+        std::unique_lock<std::shared_mutex> hold(g_handles_m);
+        handles().clear();
+    }
     modules().clear();
     vm_regions().clear();
     dir_cache().clear();
@@ -641,7 +668,7 @@ void k_HeapCreate(X86 *c) {
     set_eax(c, handle_new(H_HEAP));
 }
 void k_HeapDestroy(X86 *c) {
-    handles().erase(arg(c, 0));
+    handle_erase(arg(c, 0));
     set_eax(c, 1);
 }
 
@@ -924,6 +951,59 @@ void k_GetFileSize(X86 *c) {
     set_eax(c, (uint32_t)st.size);
 }
 
+// GetFileSizeEx(h, LARGE_INTEGER*) and GetFileTime(h, created, accessed,
+// written): the open file's host metadata, each pointer optional.
+void k_GetFileSizeEx(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    uint32_t out = arg(c, 1);
+    OsStat st{};
+    if (!o || os_fd_stat(o->fd, &st) != 0 || !out || !gm_valid(out, 8)) {
+        set_last_error(o ? 87 : ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    wr32(out, (uint32_t)st.size);
+    wr32(out + 4, (uint32_t)(st.size >> 32));
+    set_eax(c, 1);
+}
+void k_GetFileTime(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    OsStat st{};
+    if (!o || os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    const int64_t times[] = {st.ctime, st.atime, st.mtime};
+    for (int i = 0; i < 3; ++i)
+        if (uint32_t p = arg(c, 1 + i); p && gm_valid(p, 8))
+            put_filetime(p, times[i]);
+    set_eax(c, 1);
+}
+// BY_HANDLE_FILE_INFORMATION: attributes, three FILETIMEs, the volume serial
+// GetVolumeInformation reports, size, one link, and the handle as the index.
+void k_GetFileInformationByHandle(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    uint32_t out = arg(c, 1);
+    OsStat st{};
+    if (!o || os_fd_stat(o->fd, &st) != 0 || !out || !gm_valid(out, 52)) {
+        set_last_error(o ? 87 : ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    wr32(out, attrs_for(st));
+    put_filetime(out + 4, st.ctime);
+    put_filetime(out + 12, st.atime);
+    put_filetime(out + 20, st.mtime);
+    wr32(out + 28, 0x12345678); // dwVolumeSerialNumber
+    wr32(out + 32, (uint32_t)(st.size >> 32));
+    wr32(out + 36, (uint32_t)st.size);
+    wr32(out + 40, 1);         // nNumberOfLinks
+    wr32(out + 44, 0);         // nFileIndexHigh
+    wr32(out + 48, arg(c, 0)); // nFileIndexLow
+    set_eax(c, 1);
+}
+
 void k_CloseHandle(X86 *c) {
     uint32_t h = arg(c, 0);
     HObj *o = handle_any(h);
@@ -938,7 +1018,7 @@ void k_CloseHandle(X86 *c) {
     }
     if ((o->kind == H_FILE || o->kind == H_MAPPING) && o->fd >= 0)
         os_fd_close(o->fd);
-    handles().erase(h);
+    handle_erase(h);
     set_eax(c, 1);
 }
 
@@ -1016,7 +1096,7 @@ void k_FindNextFileA(X86 *c) {
 }
 
 void k_FindClose(X86 *c) {
-    handles().erase(arg(c, 0));
+    handle_erase(arg(c, 0));
     set_eax(c, 1);
 }
 
@@ -1313,8 +1393,24 @@ void win32_reset_command_line_for_test() {
     kernel32_wide_reset_command_line();
     g_cmdline_addr = 0;
 }
-// Open sched_atomic_enter stretches on this thread (defined with the scheduler).
-extern __thread uint32_t t_atomic;
+// The scheduler's per-thread fields, in one block. On Darwin every __thread
+// variable is reached through its own _tlv_get_addr call in each function
+// that reads it, and every import read several of them; one block costs one.
+// The names below are the fields' old names as variables, documented where
+// the scheduler uses them.
+struct SchedThreadLocal {
+    size_t self;         // this host thread's index in threads()
+    uint32_t free_depth; // runs free from this callback depth; UINT32_MAX: it does not
+    uint32_t atomic;     // open sched_atomic_enter stretches on this thread
+    bool is_guest;       // registered as a guest thread
+    bool detached;       // gave the baton up and keeps running
+};
+__thread SchedThreadLocal t_sched = {0, UINT32_MAX, 0, false, false};
+#define t_self (t_sched.self)
+#define t_free_depth (t_sched.free_depth)
+#define t_atomic (t_sched.atomic)
+#define t_is_guest (t_sched.is_guest)
+#define t_detached (t_sched.detached)
 
 namespace {
 
@@ -1369,6 +1465,28 @@ void k_GetStartupInfoA(X86 *c) {
     startup_info(c);
 }
 
+// The logical processors the guest is told about. One unless the game says
+// otherwise (processors in game.toml, RECOMP_PROCESSORS overrides): guest
+// threads take turns on one host thread, except in parallel stretches, and a
+// game that sizes a worker pool from this only gains from a larger count when
+// those workers run in parallel stretches.
+uint32_t processor_count() {
+    static const uint32_t n = [] {
+        uint32_t v = 1;
+#ifdef RECOMP_PROCESSORS
+        v = RECOMP_PROCESSORS;
+#endif
+        if (const char *e = recomp_env("PROCESSORS"))
+            v = (uint32_t)strtoul(e, nullptr, 10);
+        return v < 1 ? 1u : (v > 32 ? 32u : v);
+    }();
+    return n;
+}
+uint32_t processor_mask() {
+    const uint32_t n = processor_count();
+    return n >= 32 ? 0xffffffffu : (1u << n) - 1u;
+}
+
 void k_GetSystemInfo(X86 *c) {
     uint32_t p = arg(c, 0);
     if (!p) {
@@ -1376,14 +1494,14 @@ void k_GetSystemInfo(X86 *c) {
         return;
     }
     memset(g_mem + p, 0, 36);
-    wr32(p + 0, 0);           // wProcessorArchitecture = INTEL, wReserved
-    wr32(p + 4, 4096);        // dwPageSize
-    wr32(p + 8, IMAGE_BASE);  // lpMinimumApplicationAddress
-    wr32(p + 12, HEAP_LIMIT); // lpMaximumApplicationAddress
-    wr32(p + 16, 1);          // dwActiveProcessorMask
-    wr32(p + 20, 1);          // dwNumberOfProcessors
-    wr32(p + 24, 586);        // dwProcessorType = PROCESSOR_INTEL_PENTIUM
-    wr32(p + 28, 4096);       // dwAllocationGranularity is 65536 on Win32
+    wr32(p + 0, 0);                              // wProcessorArchitecture = INTEL, wReserved
+    wr32(p + 4, 4096);                           // dwPageSize
+    wr32(p + 8, IMAGE_BASE);                     // lpMinimumApplicationAddress
+    wr32(p + 12, heap_regions().back().end - 1); // lpMaximumApplicationAddress
+    wr32(p + 16, processor_mask());              // dwActiveProcessorMask
+    wr32(p + 20, processor_count());             // dwNumberOfProcessors
+    wr32(p + 24, 586);                           // dwProcessorType = PROCESSOR_INTEL_PENTIUM
+    wr32(p + 28, 4096);                          // dwAllocationGranularity is 65536 on Win32
     wr32(p + 28, 65536);
     wr32(p + 32, (5 << 8) | 6); // wProcessorLevel / wProcessorRevision
     set_eax(c, 0);
@@ -1481,17 +1599,201 @@ void k_GetVolumeInformationA(X86 *c) {
 void k_GetDiskFreeSpaceA(X86 *c) {
     disk_free_space(c);
 }
+// GetDiskFreeSpaceEx(dir, available, total, free): ULARGE_INTEGERs for the
+// same 4 GB free of 8 GB disk the classic call describes in clusters.
+void k_GetDiskFreeSpaceEx(X86 *c) {
+    const uint64_t values[] = {0x100000000ull, 0x200000000ull, 0x100000000ull};
+    for (int i = 0; i < 3; ++i)
+        if (uint32_t p = arg(c, 1 + i); p && gm_valid(p, 8)) {
+            wr32(p, (uint32_t)values[i]);
+            wr32(p + 4, (uint32_t)(values[i] >> 32));
+        }
+    set_eax(c, 1);
+}
 
-void k_GetSystemDirectoryA(X86 *c) {
-    static const char dir[] = "C:\\Windows\\System32";
+// The temporary directory is Temp under the guest root, created on first
+// use, with the trailing backslash GetTempPath always returns.
+std::string temp_directory() {
+    std::string guest = std::string(RECOMP_GUEST_ROOT) + "\\Temp";
+    std::string host = win32_host_path(guest, true);
+    if (!host.empty())
+        os_mkdir(host.c_str());
+    return guest + "\\";
+}
+void temp_path(X86 *c, bool wide) {
+    std::string dir = temp_directory();
+    uint32_t cap = arg(c, 0), buf = arg(c, 1);
+    uint32_t need = (uint32_t)dir.size() + 1; // the guest root is ASCII
+    if (!buf || cap < need) {
+        set_eax(c, need);
+        return;
+    }
+    if (!gm_valid(buf, need * (wide ? 2 : 1))) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, wide ? gm_put_wstr(buf, dir, cap) : gm_put_str(buf, dir.c_str(), cap));
+}
+void k_GetTempPathA(X86 *c) {
+    temp_path(c, false);
+}
+void k_GetTempPathW(X86 *c) {
+    temp_path(c, true);
+}
+// GetTempFileName(dir, prefix, unique, out): "<dir>\\<pre><hex>.TMP". With
+// unique 0 the first free number is taken and the file created empty; any
+// other number only names the file. Returns the number used, 0 on failure.
+void temp_file_name(X86 *c, const std::string &dir, const std::string &prefix, bool wide) {
+    uint32_t unique = arg(c, 2) & 0xffff, out = arg(c, 3);
+    std::string base = dir;
+    if (!base.empty() && base.back() != '\\' && base.back() != '/')
+        base += '\\';
+    base += prefix.substr(0, 3);
+    auto name_for = [&](uint32_t n) {
+        char hex[8];
+        snprintf(hex, sizeof hex, "%X", n);
+        return base + hex + ".TMP";
+    };
+    uint32_t used = unique;
+    std::string name = name_for(unique ? unique : 1);
+    if (!unique) {
+        static uint32_t next = 1;
+        for (uint32_t tries = 0; tries < 0xffff; ++tries, next = next % 0xffff + 1) {
+            name = name_for(next);
+            std::string host = win32_host_path(name, true);
+            int fd =
+                host.empty() ? -1 : os_fd_open(host.c_str(), OS_O_WRONLY | OS_O_CREAT | OS_O_EXCL);
+            if (fd >= 0) {
+                os_fd_close(fd);
+                used = next;
+                next = next % 0xffff + 1;
+                break;
+            }
+            if (host.empty())
+                break;
+        }
+        if (!used) {
+            set_last_error(80); // ERROR_FILE_EXISTS
+            set_eax(c, 0);
+            return;
+        }
+    }
+    uint32_t units = (uint32_t)name.size() + 1;
+    if (!out || units > 260 || !gm_valid(out, units * (wide ? 2 : 1))) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    if (wide)
+        gm_put_wstr(out, name, 260);
+    else
+        gm_put_str(out, name.c_str(), 260);
+    set_eax(c, used);
+}
+void k_GetTempFileNameA(X86 *c) {
+    temp_file_name(c, gm_str(arg(c, 0), 260), gm_str(arg(c, 1), 8), false);
+}
+void k_GetTempFileNameW(X86 *c) {
+    temp_file_name(c, gm_wstr(arg(c, 0), 260), gm_wstr(arg(c, 1), 8), true);
+}
+
+// The virtual machine keeps UTC, so local and system FILETIMEs agree.
+void k_LocalFileTimeToFileTime(X86 *c) {
+    uint32_t src = arg(c, 0), dst = arg(c, 1);
+    bool ok = src && dst && gm_valid(src, 8) && gm_valid(dst, 8);
+    if (ok)
+        memmove(g_mem + dst, g_mem + src, 8);
+    set_eax(c, ok ? 1 : 0);
+}
+
+// FormatMessageA as FormatMessageW: system messages only, "Error <code>".
+void k_FormatMessageA(X86 *c) {
+    uint32_t flags = arg(c, 0), out = arg(c, 4), cap = arg(c, 5);
+    if (!(flags & 0x1000) || (flags & (0x400 | 0x800)) || !out) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    std::string text = "Error " + std::to_string(arg(c, 2));
+    uint32_t need = (uint32_t)text.size() + 1;
+    if (flags & 0x100) { // FORMAT_MESSAGE_ALLOCATE_BUFFER
+        uint32_t buffer = gm_valid(out, 4) ? heap_alloc(std::max(cap, need), true) : 0;
+        if (!buffer) {
+            set_last_error(8);
+            set_eax(c, 0);
+            return;
+        }
+        wr32(out, buffer);
+        out = buffer;
+        cap = std::max(cap, need);
+    } else if (cap < need || !gm_valid(out, need)) {
+        set_last_error(122);
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, gm_put_str(out, text.c_str(), cap));
+}
+
+// Debugging, process, pipe, console and change-notification services that
+// a single sandboxed process cannot offer answer as Windows does when the
+// object is unavailable.
+void k_unavailable_handle(X86 *c) {
+    set_last_error(ERROR_INVALID_HANDLE_);
+    set_eax(c, 0);
+}
+void k_FindFirstChangeNotificationA(X86 *c) {
+    set_last_error(50); // ERROR_NOT_SUPPORTED
+    set_eax(c, INVALID_HANDLE_VALUE_);
+}
+void k_FindCloseChangeNotification(X86 *c) {
+    set_eax(c, 1);
+}
+// GetProcessHeaps(count, heaps): the one process heap.
+void k_GetProcessHeaps(X86 *c) {
+    uint32_t cap = arg(c, 0), out = arg(c, 1);
+    if (cap >= 1 && out && gm_valid(out, 4))
+        wr32(out, g_process_heap);
+    set_eax(c, 1);
+}
+void k_HeapWalk(X86 *c) {
+    set_last_error(259); // ERROR_NO_MORE_ITEMS
+    set_eax(c, 0);
+}
+
+void directory_result_a(X86 *c, const char *dir) {
     uint32_t buf = arg(c, 0), size = arg(c, 1);
-    uint32_t len = sizeof dir - 1;
+    uint32_t len = uint32_t(strlen(dir));
     if (size <= len) {
         set_eax(c, len + 1);
         return;
     }
+    if (!buf || !gm_valid(buf, len + 1)) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
     memcpy(g_mem + buf, dir, len + 1);
     set_eax(c, len);
+}
+void k_GetSystemDirectoryA(X86 *c) {
+    directory_result_a(c, "C:\\Windows\\System32");
+}
+void k_GetWindowsDirectoryA(X86 *c) {
+    directory_result_a(c, "C:\\Windows");
+}
+void k_DisableThreadLibraryCalls(X86 *c) {
+    // Per-module thread notification control is not modeled. Report that
+    // limitation with the correct one-argument ABI, without drifting ESP.
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED_);
+    set_eax(c, 0);
+}
+
+void k_SetThreadExecutionState(X86 *c) {
+    // No host power assertion is installed. Zero is the documented failure
+    // result; the single argument must still be removed from the guest stack.
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED_);
+    set_eax(c, 0);
 }
 
 void k_GetLogicalDriveStringsA(X86 *c) {
@@ -1511,6 +1813,7 @@ void k_GetDriveTypeA(X86 *c) {
 // drives simulation: 004a5590 uses 005cd92c/005cd930 and the real clock.
 // Return the draw deadline to retire after reading the real host time.
 static uint32_t native_frame_clock(X86 *c) {
+#if RECOMP_MODS_BUILTIN_POPULOUS
     using Clock = std::chrono::steady_clock;
     static FrameDeadline deadline;
     static int active = 0;
@@ -1547,6 +1850,12 @@ static uint32_t native_frame_clock(X86 *c) {
         return RECOMP_HOOK_FRAME_CLOCK_WAIT_DEADLINE;
     }
     return 0;
+#else
+    // No timing integration is configured for this game. Preserve its own
+    // GetTickCount-based pacing without reading another game's deadlines.
+    (void)c;
+    return 0;
+#endif
 }
 void k_GetTickCount(X86 *c) {
     const uint32_t draw_deadline = native_frame_clock(c);
@@ -1723,22 +2032,49 @@ void k_QueryPerformanceCounter(X86 *c) {
     set_eax(c, 1);
 }
 
+// The Interlocked functions run under the same host lock as the guest's own
+// LOCK-prefixed instructions (recomp_lock_acquire): with threads in parallel
+// the baton no longer makes a read-modify-write atomic against a detached
+// thread, and with the lock no thread needs the baton to call them.
 void k_InterlockedIncrement(X86 *c) {
     uint32_t p = arg(c, 0);
+    recomp_lock_acquire();
     uint32_t v = rd32(p) + 1;
     wr32(p, v);
+    recomp_lock_release();
     set_eax(c, v);
 }
 void k_InterlockedDecrement(X86 *c) {
     uint32_t p = arg(c, 0);
+    recomp_lock_acquire();
     uint32_t v = rd32(p) - 1;
     wr32(p, v);
+    recomp_lock_release();
     set_eax(c, v);
 }
 void k_InterlockedExchange(X86 *c) {
     uint32_t p = arg(c, 0), v = arg(c, 1);
+    recomp_lock_acquire();
     uint32_t old = rd32(p);
     wr32(p, v);
+    recomp_lock_release();
+    set_eax(c, old);
+}
+void k_InterlockedExchangeAdd(X86 *c) {
+    uint32_t p = arg(c, 0);
+    recomp_lock_acquire();
+    uint32_t old = rd32(p);
+    wr32(p, old + arg(c, 1));
+    recomp_lock_release();
+    set_eax(c, old);
+}
+void k_InterlockedCompareExchange(X86 *c) {
+    uint32_t p = arg(c, 0);
+    recomp_lock_acquire();
+    uint32_t old = rd32(p);
+    if (old == arg(c, 2))
+        wr32(p, arg(c, 1));
+    recomp_lock_release();
     set_eax(c, old);
 }
 
@@ -1754,6 +2090,19 @@ void k_InitializeCriticalSection(X86 *c) {
         wr32(p + 4, 0xffffffffu); // LockCount = -1 (unowned)
     }
     set_eax(c, 0);
+}
+// Initialize the same scheduler-owned lock through the BOOL-returning API.
+// GetSystemInfo exposes one guest processor, so Windows ignores the requested
+// spin count and stores zero rather than spinning while another task holds it.
+void k_InitializeCriticalSectionAndSpinCount(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p || !gm_valid(p, 24)) {
+        set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+        set_eax(c, 0);
+        return;
+    }
+    k_InitializeCriticalSection(c);
+    set_eax(c, 1);
 }
 void k_EnterCriticalSection(X86 *c) {
     imports_call_leaves_surfaces();
@@ -1801,6 +2150,7 @@ void k_ReleaseSemaphore(X86 *c) {
         return;
     }
     o->count += n;
+    sched_wake_handle(arg(c, 0));
     set_eax(c, 1);
 }
 
@@ -1812,6 +2162,9 @@ void k_ResetEvent(X86 *c) {
     if (o)
         o->signalled = false;
     set_eax(c, o ? 1 : 0);
+}
+void k_OpenMutexA(X86 *c) {
+    open_mutex_named(c, gm_str(arg(c, 2)));
 }
 void k_CreateMutexA(X86 *c) {
     create_mutex_named(c, gm_str(arg(c, 2)));
@@ -1830,7 +2183,7 @@ void k_ReleaseMutex(X86 *c) {
         --o->owner_recursion;
     if (!o->owner_recursion) {
         o->owner_tid = 0;
-        sched_wake_all();
+        sched_wake_handle(arg(c, 0));
     }
     set_eax(c, 1);
 }
@@ -1855,7 +2208,7 @@ void k_SetEvent(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_EVENT);
     if (o) {
         o->signalled = true;
-        sched_wake_all();
+        sched_wake_handle(arg(c, 0));
     }
     set_eax(c, o ? 1 : 0);
 }
@@ -1908,7 +2261,9 @@ const uint32_t WAIT_TIMEOUT_ = 0x102;
 // wait can complete, at which point the wait is *taken* (a semaphore
 // decremented, an auto-reset event cleared, a mutex owned) by the scheduler
 // itself, so exactly one waiter can ever be released by one signal.
-enum WaitKind : uint8_t { W_NONE, W_OBJECTS, W_CRITSEC };
+// W_DETACHED: running a parallel stretch without the baton (see sched_detach).
+// Never satisfied by the scheduler: only the thread itself ends it.
+enum WaitKind : uint8_t { W_NONE, W_OBJECTS, W_CRITSEC, W_DETACHED };
 
 struct GuestThread {
     size_t index = 0;
@@ -1940,6 +2295,10 @@ struct GuestThread {
     double deadline = 0.0;    // monotonic seconds
     uint32_t wait_result = 0; // what the wait returns once released
     double last_yield = 0.0;  // for the bounded scheduling checkpoint
+    // Where this thread parks under g_sched_m. One per thread, so a baton
+    // handoff wakes only its new holder: a shared condition woke every parked
+    // thread on every handoff, at a few microseconds each.
+    std::condition_variable_any cv;
     jmp_buf exit_jmp;
     uint32_t exit_code = 0;
 };
@@ -1951,14 +2310,47 @@ double sched_now() {
     return (double)os_monotonic_ns() * 1e-9;
 }
 
+// Reserved once and only appended to under g_sched_m, so a detached thread
+// reading its own entry never races a reallocation.
+const size_t MAX_GUEST_THREADS = 4096;
 std::vector<GuestThread *> &threads() {
-    static std::vector<GuestThread *> v;
+    static std::vector<GuestThread *> v = [] {
+        std::vector<GuestThread *> r;
+        r.reserve(MAX_GUEST_THREADS);
+        return r;
+    }();
     return v;
 }
 
 std::mutex g_sched_m;
-std::condition_variable_any g_sched_cv;
 size_t g_baton = 0; // index of the thread allowed to run
+// Threads in a parallel stretch, and threads waiting to end one. Atomic so a
+// baton holder can see a waiter without taking the lock.
+uint32_t g_detached_count = 0;
+uint32_t g_attach_waiting = 0;
+
+// Caller holds g_sched_m. Every parked thread re-examines its state: for a
+// change any of them may be waiting on (a process exit, a host signal).
+void sched_notify_all_locked() {
+    for (GuestThread *t : threads())
+        t->cv.notify_all();
+}
+
+// Caller holds g_sched_m. Only the baton holder decides who runs, so a change
+// to guest object state needs only it to look again; everyone else is parked
+// until the baton reaches them.
+void sched_notify_holder_locked() {
+    if (parallel_threads()) {
+        // No thread schedules the others: each blocked one checks its own
+        // wait when told something changed.
+        sched_notify_all_locked();
+        return;
+    }
+    if (g_baton < threads().size())
+        threads()[g_baton]->cv.notify_all();
+    else
+        sched_notify_all_locked();
+}
 // Read by the host from the very thread that sets it, so a plain bool is the
 // whole of it: no other thread looks.
 bool g_in_idle_slice = false;
@@ -1967,13 +2359,12 @@ void (*g_input_drain)() = nullptr;
 bool g_exit_requested = false; // a guest thread called ExitProcess
 uint32_t g_exit_requested_code = 0;
 uint32_t g_next_thread_id = 2; // 1 is the main thread
-__thread size_t t_self = 0;    // this host thread's index in threads()
-// Guest-thread identity is REGISTERED, never inferred. t_self is a
-// __thread size_t defaulting to 0, so an unregistered host thread asking
-// "am I a guest thread?" would answer by claiming to be threads()[0]. This
-// flag is set only where a thread begins running guest code and cleared when
-// it stops, so a host thread can never mistake itself for one.
-__thread bool t_is_guest = false;
+// Guest-thread identity is REGISTERED, never inferred. t_self (in t_sched)
+// defaults to 0, so an unregistered host thread asking "am I a guest
+// thread?" would answer by claiming to be threads()[0]. t_is_guest is set
+// only where a thread begins running guest code and cleared when it stops,
+// so a host thread can never mistake itself for one.
+
 // The running thread's register file and id, as plain thread-locals. A signal
 // handler needs these and must not touch cur_thread(), which allocates on
 // first use and indexes a vector; neither is async-signal-safe. Null means the
@@ -2199,7 +2590,7 @@ bool sched_in_idle_slice() {
 // it so it re-evaluates. Signalling costs nothing when nobody is parked.
 void sched_input_arrived() {
     g_sched_m.lock();
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -2238,6 +2629,41 @@ void thread_finish_exit_process();
 // 0 for "no deadline, wake when something changes"). The lock is released
 // across a host slice, so the host may call back into the runtime - signalling
 // a guest event, most obviously - without deadlocking against the scheduler.
+// True while the run thread sleeps in the host's event wait as scheduler. A
+// wake is sent only then, and only once: audio notifications signal guest
+// events hundreds of times a second, and an event per signal floods the
+// host's queue.
+bool g_host_asleep = false;
+void (*g_idle_wake)() = nullptr;
+void wake_host_if_asleep() {
+    if (g_idle_wake && __atomic_exchange_n(&g_host_asleep, false, __ATOMIC_SEQ_CST))
+        g_idle_wake();
+}
+
+// RECOMP_PARALLEL_STATS also reports the run thread's sleeps as scheduler in
+// the host's event wait: how long, and how many ran out their whole slice.
+void idle_sleep_stats(double slept, double slice) {
+    static const bool on = recomp_env("PARALLEL_STATS") != nullptr;
+    if (!on)
+        return;
+    static double total = 0.0, since = 0.0;
+    static uint32_t sleeps = 0, full = 0;
+    const double now = sched_now();
+    if (!since)
+        since = now;
+    total += slept;
+    ++sleeps;
+    if (slept >= slice * 0.9 && slice > 0.005)
+        ++full;
+    if (now - since >= 5.0) {
+        fprintf(stderr, "[sched] idle: %u sleeps in %.1f s, %.1f ms asleep, %u ran out a slice\n",
+                sleeps, now - since, total * 1e3, full);
+        total = 0.0;
+        sleeps = full = 0;
+        since = now;
+    }
+}
+
 void sched_wait_locked(size_t me, double until, double max_slice) {
     double now = sched_now();
     if (until && until <= now)
@@ -2249,17 +2675,42 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         if (until && until - now < slice)
             slice = until - now;
         int (*waiter)(double) = g_idle_waiter;
+        // Set while the lock is still held, so a signal sent once it drops
+        // finds it set and wakes the host.
+        if (!awaiting_baton)
+            __atomic_store_n(&g_host_asleep, true, __ATOMIC_SEQ_CST);
         g_sched_m.unlock();
         // The lock is down and another guest thread may take the baton and run
         // guest code for the whole slice. Say so, so the host can hold back
         // anything the guest would see - input delivery, and mod callbacks
         // above all - until it holds the baton itself.
         g_in_idle_slice = true;
-        // AppKit's event wait cannot hear g_sched_cv. Sleeping there for each
+        // AppKit's event wait cannot hear the scheduler's condition. Sleeping there for each
         // handoff makes short mouse/keyboard workers cost a full 2 ms slice,
         // many times per rendered frame while the pointer moves. Poll events
         // first, then wait on the notification the returning worker signals.
-        waiter(awaiting_baton ? 0.0 : slice);
+        const double slept_from = sched_now();
+        // With threads detached, a returning one needs the baton within
+        // microseconds, and the host's event wait cannot promise that (it
+        // sleeps rather than pumps when it pumped moments ago). Poll the host,
+        // then sleep on this thread's condition, which a returning thread
+        // signals, briefly enough that the window is still serviced.
+        const bool others_free = __atomic_load_n(&g_detached_count, __ATOMIC_RELAXED) != 0;
+        waiter(awaiting_baton || others_free ? 0.0 : slice);
+        __atomic_store_n(&g_host_asleep, false, __ATOMIC_SEQ_CST);
+        if (others_free && !awaiting_baton) {
+            g_in_idle_slice = false;
+            g_sched_m.lock();
+            double wait = std::min(slice, 0.004);
+            if (until)
+                wait = std::min(wait, until - sched_now());
+            if (wait > 0.0)
+                threads()[me]->cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
+            idle_sleep_stats(sched_now() - slept_from, slice);
+            return;
+        }
+        if (!awaiting_baton)
+            idle_sleep_stats(sched_now() - slept_from, slice);
         g_in_idle_slice = false;
         g_sched_m.lock();
         if (!awaiting_baton || g_baton == me)
@@ -2275,7 +2726,7 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         return;
     if (wait > 1.0)
         wait = 1.0;
-    g_sched_cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
+    threads()[me]->cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
 }
 
 // ---------------------------------------------------------------------------
@@ -2306,7 +2757,10 @@ void record_handoff_locked(size_t from, size_t to, const char *why) {
 }
 
 const char *wait_kind_name(WaitKind k) {
-    return k == W_OBJECTS ? "objects" : (k == W_CRITSEC ? "critical section" : "-");
+    return k == W_OBJECTS    ? "objects"
+           : k == W_CRITSEC  ? "critical section"
+           : k == W_DETACHED ? "detached"
+                             : "-";
 }
 
 // Caller holds g_sched_m.
@@ -2441,20 +2895,41 @@ const uint32_t CS_OFF_LOCK_COUNT = 4; // -1 unowned, else recursion - 1
 const uint32_t CS_OFF_RECURSION = 8;
 const uint32_t CS_OFF_OWNER = 12; // owning thread id, 0 unowned
 
-bool critsec_available(uint32_t cs, uint32_t tid) {
+// A critical section is taken by a compare-and-swap of its owner word, so
+// an uncontended Enter/Leave needs no g_sched_m: with threads in parallel
+// every one of them used to queue on that one mutex. Every acquisition goes
+// through here, a blocked waiter's included, so two threads cannot both own
+// a section. A section not 4-byte aligned (Windows always aligns one) is
+// taken the old way, only ever under g_sched_m.
+std::atomic<uint32_t> g_critsec_waiters{0}; // threads blocked in W_CRITSEC
+bool critsec_try_take(uint32_t cs, uint32_t tid, bool locked) {
     if (!cs || !gm_valid(cs, 24))
         return true;
-    uint32_t owner = rd32(cs + CS_OFF_OWNER);
-    return owner == 0 || owner == tid;
-}
-
-void critsec_take(uint32_t cs, uint32_t tid) {
-    if (!cs || !gm_valid(cs, 24))
-        return;
-    uint32_t rec = rd32(cs + CS_OFF_OWNER) == tid ? rd32(cs + CS_OFF_RECURSION) : 0;
-    wr32(cs + CS_OFF_OWNER, tid);
-    wr32(cs + CS_OFF_RECURSION, rec + 1);
-    wr32(cs + CS_OFF_LOCK_COUNT, rec); // LockCount is recursion - 1
+    uint32_t *owner = reinterpret_cast<uint32_t *>(g_mem + cs + CS_OFF_OWNER);
+    const bool aligned = ((cs + CS_OFF_OWNER) & 3) == 0;
+    if (!aligned && !locked)
+        return false; // the caller retries under g_sched_m
+    const uint32_t now =
+        aligned ? __atomic_load_n(owner, __ATOMIC_ACQUIRE) : rd32(cs + CS_OFF_OWNER);
+    if (now == tid) { // recursion: only the owner writes these
+        const uint32_t rec = rd32(cs + CS_OFF_RECURSION) + 1;
+        wr32(cs + CS_OFF_RECURSION, rec);
+        wr32(cs + CS_OFF_LOCK_COUNT, rec - 1); // LockCount is recursion - 1
+        return true;
+    }
+    if (now != 0)
+        return false;
+    if (aligned) {
+        uint32_t expect = 0;
+        if (!__atomic_compare_exchange_n(owner, &expect, tid, false, __ATOMIC_SEQ_CST,
+                                         __ATOMIC_ACQUIRE))
+            return false;
+    } else {
+        wr32(cs + CS_OFF_OWNER, tid);
+    }
+    wr32(cs + CS_OFF_RECURSION, 1);
+    wr32(cs + CS_OFF_LOCK_COUNT, 0);
+    return true;
 }
 
 // Caller holds g_sched_m.  Can this blocked thread's wait complete now?  If it
@@ -2485,12 +2960,14 @@ bool sched_satisfy_locked(GuestThread *t) {
             t->wait_result = (ab ? 0x80u : 0u) + hit;
         }
     } else if (t->wait_kind == W_CRITSEC) {
-        if (!critsec_available(t->wait_cs, t->id))
+        if (!critsec_try_take(t->wait_cs, t->id, true))
             return false;
-        critsec_take(t->wait_cs, t->id);
+        g_critsec_waiters.fetch_sub(1, std::memory_order_seq_cst);
         t->wait_result = 0;
     } else if (t->wait_kind == W_NONE && t->has_deadline) {
         return false; // a plain sleep: only time releases it
+    } else if (t->wait_kind == W_DETACHED) {
+        return false; // running; it asks for the baton back itself
     }
     t->blocked = false;
     t->wait_kind = W_NONE;
@@ -2520,14 +2997,17 @@ void sched_expire_locked() {
     for (GuestThread *t : threads()) {
         if (!t->blocked)
             continue;
-        if (sched_satisfy_locked(t))
+        if (sched_satisfy_locked(t)) {
+            t->cv.notify_all(); // released here: it may be asleep on its own wait
             continue;
+        }
         if (t->has_deadline && now >= t->deadline) {
             t->blocked = false;
             t->wait_result = t->wait_kind == W_NONE ? 0 : 0x102; // WAIT_TIMEOUT
             t->wait_kind = W_NONE;
             t->wait_n = 0;
             t->has_deadline = false;
+            t->cv.notify_all();
         }
     }
 }
@@ -2605,7 +3085,7 @@ void sched_run_others_locked(size_t me, const char *why) {
         if (next != NO_THREAD) {
             g_baton = next;
             record_handoff_locked(me, next, why);
-            g_sched_cv.notify_all();
+            sched_notify_holder_locked();
             // Wait for the baton, then loop: holding it is not the same as
             // being runnable, and a thread that ends hands the baton on
             // without knowing who is eligible. The run thread services the
@@ -2647,7 +3127,8 @@ void sched_run_others_locked(size_t me, const char *why) {
         double deadline = sched_earliest_deadline_locked();
         if (deadline == 0.0) {
             static bool told = false;
-            if (!told) {
+            // A detached thread is running and will ask for the baton back.
+            if (!told && !__atomic_load_n(&g_detached_count, __ATOMIC_RELAXED)) {
                 told = true;
                 dump_scheduler_locked("every guest thread is blocked with no deadline "
                                       "and nothing left to signal them",
@@ -2668,14 +3149,144 @@ void sched_run_others_locked(size_t me, const char *why) {
 // Caller holds g_sched_m.  A thread that is ending gives the baton to whoever
 // can run.  When nobody can, it goes to the main thread, which re-enters the
 // scheduler and sleeps on the deadlines from there.
+// ---------------------------------------------------------------------------
+// Parallel threads mode: the baton as a lock. Free (NO_THREAD) when nobody
+// holds it, so a thread that needs it takes it without waking anyone; a
+// release hands it to the first waiting thread.
+// ---------------------------------------------------------------------------
+std::deque<size_t> g_baton_queue; // under g_sched_m
+uint32_t g_baton_waiting = 0;     // its size, readable without the lock
+
+// Caller holds g_sched_m.
+void baton_release_locked() {
+    while (!g_baton_queue.empty()) {
+        const size_t next = g_baton_queue.front();
+        g_baton_queue.pop_front();
+        __atomic_store_n(&g_baton_waiting, (uint32_t)g_baton_queue.size(), __ATOMIC_RELAXED);
+        if (next < threads().size() && !threads()[next]->finished) {
+            g_baton = next;
+            threads()[next]->cv.notify_all();
+            return;
+        }
+    }
+    g_baton = NO_THREAD;
+}
+
+// Caller holds g_sched_m. Returns holding the baton. The run thread keeps the
+// host's events pumped while it waits.
+void baton_acquire_locked(size_t me) {
+    if (g_baton == me)
+        return;
+    if (g_baton == NO_THREAD && g_baton_queue.empty()) {
+        g_baton = me;
+        return;
+    }
+    g_baton_queue.push_back(me);
+    __atomic_store_n(&g_baton_waiting, (uint32_t)g_baton_queue.size(), __ATOMIC_RELAXED);
+    while (g_baton != me) {
+        if (g_baton == NO_THREAD || g_baton >= threads().size() || threads()[g_baton]->finished) {
+            auto it = std::find(g_baton_queue.begin(), g_baton_queue.end(), me);
+            if (it != g_baton_queue.end())
+                g_baton_queue.erase(it);
+            __atomic_store_n(&g_baton_waiting, (uint32_t)g_baton_queue.size(), __ATOMIC_RELAXED);
+            g_baton = me;
+            break;
+        }
+        if (threads()[me]->is_main && g_idle_waiter) {
+            int (*waiter)(double) = g_idle_waiter;
+            g_sched_m.unlock();
+            g_in_idle_slice = true;
+            waiter(0.0);
+            g_in_idle_slice = false;
+            g_sched_m.lock();
+            if (g_baton == me)
+                break;
+            threads()[me]->cv.wait_for(g_sched_m, std::chrono::duration<double>(0.002));
+        } else {
+            threads()[me]->cv.wait_for(g_sched_m, std::chrono::duration<double>(1.0));
+        }
+    }
+}
+
+// Caller holds g_sched_m and the baton; `me` is blocked. Gives the baton up
+// while waiting and checks its own wait each time something changes or its
+// deadline comes, under the baton, which is what makes reading the handle
+// table safe. Returns holding the baton with the wait complete.
+void parallel_block_locked(GuestThread *me) {
+    baton_release_locked();
+    for (;;) {
+        // Its own wait only, under g_sched_m: critical sections and timed
+        // sleeps live there, and the handle table has its own lock. The
+        // baton is taken back only once the wait is over.
+        apply_host_signals_locked();
+        if (!sched_satisfy_locked(me) && me->has_deadline && sched_now() >= me->deadline) {
+            me->blocked = false;
+            me->wait_result = me->wait_kind == W_NONE ? 0 : 0x102; // WAIT_TIMEOUT
+            me->wait_kind = W_NONE;
+            me->wait_n = 0;
+            me->has_deadline = false;
+        }
+        if (!me->blocked)
+            break;
+        if ((g_exited || g_exit_requested) && !me->is_main) {
+            baton_acquire_locked(me->index);
+            g_sched_m.unlock();
+            thread_finish_exit_process(); // does not return
+        }
+        if (g_exit_requested && !g_exited && me->is_main) {
+            me->blocked = false;
+            me->wait_kind = W_NONE;
+            me->wait_n = 0;
+            me->has_deadline = false;
+            me->wait_result = 0x102;
+            break;
+        }
+        if (me->is_main && g_input_pending && g_input_drain && mods_hook_depth() == 0 &&
+            g_input_pending()) {
+            baton_acquire_locked(me->index);
+            g_sched_m.unlock();
+            g_input_drain();
+            g_sched_m.lock();
+            baton_release_locked();
+            continue;
+        }
+        double wait = me->has_deadline ? me->deadline - sched_now() : 1.0;
+        // Only a signal on its own objects wakes it (sched_wake_handle), and
+        // time sets a waitable timer: look again when one is due.
+        if (me->wait_kind == W_OBJECTS)
+            for (uint32_t i = 0; i < me->wait_n; ++i)
+                if (HObj *o = handle_any(me->wait_h[i]); o && o->timer && o->timer_armed)
+                    wait = std::min(wait, std::max(o->timer_due - sched_now(), 0.0005));
+        if (me->is_main && g_idle_waiter) {
+            int (*waiter)(double) = g_idle_waiter;
+            g_sched_m.unlock();
+            g_in_idle_slice = true;
+            waiter(0.0);
+            g_in_idle_slice = false;
+            g_sched_m.lock();
+            wait = std::min(wait, 0.004);
+        }
+        if (me->blocked && wait > 0.0)
+            me->cv.wait_for(g_sched_m, std::chrono::duration<double>(std::min(wait, 1.0)));
+    }
+    baton_acquire_locked(me->index);
+}
+
 void sched_handoff_on_exit_locked(size_t me, const char *why) {
+    if (parallel_threads()) {
+        record_handoff_locked(me, NO_THREAD, why);
+        if (g_baton == me)
+            baton_release_locked();
+        sched_notify_all_locked(); // a wait on this thread's handle may complete
+        return;
+    }
     sched_expire_locked();
     size_t next = sched_next_runnable_locked(me);
     if (next == NO_THREAD)
         next = 0;
     g_baton = next;
     record_handoff_locked(me, next, why);
-    g_sched_cv.notify_all();
+    sched_notify_holder_locked();
 }
 
 // Blocks the calling thread until its wait completes or its deadline passes.
@@ -2694,7 +3305,13 @@ uint32_t guest_block(const char *why) {
         return 0x102;
     }
     me->last_yield = sched_now();
-    sched_run_others_locked(me->index, why);
+    if (parallel_threads()) {
+        const double began = me->last_yield;
+        parallel_block_locked(me);
+        if (me->is_main)
+            parallel_main_blocked_locked(sched_now() - began, why);
+    } else
+        sched_run_others_locked(me->index, why);
     uint32_t r = me->wait_result;
     g_sched_m.unlock();
     if (g_exit_requested)
@@ -2720,13 +3337,24 @@ bool guest_yield() {
         return false;
     }
     me->last_yield = sched_now();
+    if (parallel_threads()) {
+        const bool others = !g_baton_queue.empty();
+        if (others) {
+            baton_release_locked();
+            baton_acquire_locked(me->index);
+        }
+        g_sched_m.unlock();
+        if (others && g_exit_requested)
+            thread_finish_exit_process();
+        return others;
+    }
     sched_expire_locked();
     size_t next = sched_next_runnable_locked(me->index);
     bool moved = next != NO_THREAD && next != me->index;
     if (moved) {
         g_baton = next;
         record_handoff_locked(me->index, next, "yield");
-        g_sched_cv.notify_all();
+        sched_notify_holder_locked();
         while (g_baton != me->index)
             sched_wait_locked(me->index, 0.0, HOST_IDLE_BATON_SLICE);
     }
@@ -2752,6 +3380,20 @@ const double SCHED_SLICE_SECONDS = 0.001;
 void guest_sleep_ms(uint32_t ms) {
     sched_sleep_ms(ms);
 }
+void guest_sleep_seconds(double seconds) {
+    if (!(seconds > 0))
+        return;
+    sched_run_checkpoint();
+    GuestThread *me = cur_thread();
+    g_sched_m.lock();
+    me->blocked = true;
+    me->wait_kind = W_NONE;
+    me->wait_n = 0;
+    me->has_deadline = true;
+    me->deadline = sched_now() + seconds;
+    g_sched_m.unlock();
+    guest_block("sleep");
+}
 uint32_t guest_wait_objects(const uint32_t *handles, uint32_t count, bool wait_all,
                             uint32_t timeout_ms) {
     return sched_wait_objects(handles, count, wait_all, timeout_ms);
@@ -2768,6 +3410,13 @@ void host_set_idle_waiter(int (*fn)(double seconds)) {
     g_idle_waiter = fn;
 }
 
+// Interrupts the idle waiter from another thread. A thread ending a parallel
+// stretch uses it: the run thread may be asleep in the host's event wait as
+// the scheduler, which a condition variable cannot reach.
+void host_set_idle_wake(void (*fn)()) {
+    g_idle_wake = fn;
+}
+
 // Signals a guest event object from a host thread. Safe to call from anywhere,
 // including while a guest thread holds the baton: the request is queued under
 // the scheduler lock and applied by the next thread to enter the scheduler,
@@ -2780,8 +3429,12 @@ void guest_event_signal_from_host(uint32_t handle) {
         return;
     g_sched_m.lock();
     g_host_signals.push_back(handle);
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
+    // The run thread may be asleep in the host's event wait as the scheduler,
+    // which hears no condition variable: without this a thread waiting on a
+    // host-signalled event (a sound buffer notification) waits out the slice.
+    wake_host_if_asleep();
 }
 
 // Hands the baton to whatever else can run and takes it back. False means
@@ -2793,10 +3446,242 @@ bool host_guest_yield() {
     return guest_yield();
 }
 
+// ---------------------------------------------------------------------------
+// Parallel stretches. A guest function listed in RECOMP_PARALLEL_ENTRIES (or
+// the game's parallel_entries) runs without the baton on its worker thread,
+// alongside whichever thread holds it, as it would on a second core. Only code
+// that needs no runtime state may run so: the listed functions must reach no
+// import except through imports_dispatch, which takes the baton back for the
+// call, and no LOCK-prefixed instruction (translated as a plain
+// read-modify-write). Anything that raises, unwinds or otherwise leaves the
+// stretch abnormally takes the baton back first and keeps it.
+// ---------------------------------------------------------------------------
+__thread double t_detached_at = 0.0;
+
+// Parallel threads (RECOMP_THREADING=parallel, or the game's threading):
+// every guest thread runs guest code without the baton, which is held only
+// for an import, as a lock. Blocking waits still go through the scheduler.
+// t_free_depth marks a thread that runs free (UINT32_MAX: it does not).
+// guest_call takes the baton back before a callback returns to host code.
+bool parallel_threads() {
+    static const bool on = [] {
+        const char *v = recomp_env("THREADING");
+#ifdef RECOMP_THREADING_PARALLEL
+        if (!v)
+            return RECOMP_THREADING_PARALLEL != 0;
+#endif
+        return v && strcmp(v, "parallel") == 0;
+    }();
+    return on;
+}
+
+// RECOMP_PARALLEL_STATS: every five seconds, how many stretches ran, how long
+// they ran detached, how long ending them waited for the baton, and how often
+// two overlapped. In parallel threads mode also how long the main thread
+// waited for the baton and how long it was blocked in guest waits.
+struct ParallelStats {
+    uint64_t stretches = 0, overlapped = 0, main_blocks = 0;
+    double detached_s = 0.0, waited_s = 0.0, since = 0.0, main_waited_s = 0.0, main_blocked_s = 0.0;
+    std::map<std::string, double> main_blocked_by; // guest_block's reason
+};
+ParallelStats g_par_stats;
+void parallel_main_blocked_locked(double seconds, const char *why) {
+    g_par_stats.main_blocked_by[why] += seconds;
+    g_par_stats.main_blocked_s += seconds;
+    ++g_par_stats.main_blocks;
+}
+
+void parallel_stats_locked(double detached, double waited, bool main = false) {
+    static const bool on = recomp_env("PARALLEL_STATS") != nullptr;
+    if (!on)
+        return;
+    ParallelStats &p = g_par_stats;
+    ++p.stretches;
+    p.detached_s += detached;
+    p.waited_s += waited;
+    if (main)
+        p.main_waited_s += waited;
+    const double now = sched_now();
+    if (!p.since)
+        p.since = now;
+    if (now - p.since >= 5.0) {
+        fprintf(stderr,
+                "[sched] parallel: %llu stretches in %.1f s, %.1f ms detached, %.1f ms waiting "
+                "to attach (main %.1f), %llu overlapping another; main blocked %.1f ms in "
+                "%llu waits\n",
+                (unsigned long long)p.stretches, now - p.since, p.detached_s * 1e3,
+                p.waited_s * 1e3, p.main_waited_s * 1e3, (unsigned long long)p.overlapped,
+                p.main_blocked_s * 1e3, (unsigned long long)p.main_blocks);
+        for (auto &kv : p.main_blocked_by)
+            fprintf(stderr, "[sched]   main blocked in %s: %.1f ms\n", kv.first.c_str(),
+                    kv.second * 1e3);
+        p = ParallelStats{};
+        p.since = now;
+    }
+}
+
+bool sched_thread_is_main() {
+    return t_is_guest && cur_thread()->is_main;
+}
+
+bool sched_thread_detached() {
+    return t_detached;
+}
+
+// Starts and ends this thread's free running in parallel threads mode; both
+// do nothing otherwise.
+void sched_run_free_begin() {
+    if (!parallel_threads())
+        return;
+    t_free_depth = recomp_callback_depth();
+    sched_detach();
+}
+void sched_run_free_end() {
+    sched_attach();
+    t_free_depth = UINT32_MAX;
+}
+// True when this thread may give the baton up again after an import.
+bool sched_may_run_free() {
+    return t_free_depth != UINT32_MAX && !t_atomic;
+}
+// Whether it should, now. The run thread calls in thousands of times a frame
+// (Direct3D), so it keeps the baton between calls until another thread
+// queues for it; a worker can compute for long between calls, so it lets go.
+bool sched_exit_pending() {
+    return g_exit_requested || g_exited;
+}
+bool sched_should_release(const X86 *c) {
+    if (__atomic_load_n(&g_baton_waiting, __ATOMIC_RELAXED))
+        return true;
+    // The run thread's context is the loader's, which answers without a
+    // thread-local on the path every Direct3D call takes.
+    return c != loader_context() && !cur_thread()->is_main;
+}
+
+// Gives up the baton while keeping on running. The baton goes to a runnable
+// thread or, when none is, to a blocked one that then sleeps on the deadlines
+// as the scheduler, exactly as a thread that ends hands it on. False when
+// this thread may not detach: the main thread (it services the host), one
+// inside an atomic stretch, or one that does not hold the baton.
+bool sched_detach() {
+    if (t_detached || !t_is_guest || t_atomic || threads().size() < 2)
+        return false;
+    GuestThread *me = cur_thread();
+    if (me->is_main && !parallel_threads())
+        return false;
+    g_sched_m.lock();
+    if (g_baton != me->index || g_exit_requested) {
+        g_sched_m.unlock();
+        return false;
+    }
+    if (parallel_threads()) {
+        baton_release_locked();
+        t_detached = true;
+        __atomic_fetch_add(&g_detached_count, 1u, __ATOMIC_RELAXED);
+        t_detached_at = sched_now();
+        g_sched_m.unlock();
+        return true;
+    }
+    me->blocked = true;
+    me->wait_kind = W_DETACHED;
+    me->wait_n = 0;
+    me->has_deadline = false;
+    sched_expire_locked();
+    size_t next = sched_next_runnable_locked(me->index);
+    if (next == NO_THREAD)
+        for (GuestThread *t : threads())
+            if (t != me && !t->finished && (t->is_main || t->spawned) &&
+                t->wait_kind != W_DETACHED) {
+                next = t->index;
+                break;
+            }
+    if (next != NO_THREAD) {
+        g_baton = next;
+        record_handoff_locked(me->index, next, "detach");
+        sched_notify_holder_locked();
+    }
+    t_detached = true;
+    if (__atomic_fetch_add(&g_detached_count, 1u, __ATOMIC_RELAXED))
+        ++g_par_stats.overlapped;
+    t_detached_at = sched_now();
+    g_sched_m.unlock();
+    return true;
+}
+
+// Ends a parallel stretch: waits until the baton comes back. Does nothing
+// for a thread that is not detached, so every path may call it.
+void sched_attach() {
+    if (!t_detached)
+        return;
+    GuestThread *me = cur_thread();
+    const double ended = sched_now();
+    g_sched_m.lock();
+    t_detached = false;
+    __atomic_fetch_sub(&g_detached_count, 1u, __ATOMIC_RELAXED);
+    if (parallel_threads()) {
+        baton_acquire_locked(me->index);
+        me->last_yield = sched_now();
+        parallel_stats_locked(ended - t_detached_at, me->last_yield - ended, me->is_main);
+        g_sched_m.unlock();
+        // A free worker kept running after the main thread performed the
+        // exit (which consumes the request); it ends at its first call back.
+        if (g_exit_requested || (g_exited && !me->is_main))
+            thread_finish_exit_process();
+        return;
+    }
+    me->blocked = false;
+    me->wait_kind = W_NONE;
+    if (g_baton != me->index) {
+        // RECOMP_PARALLEL_STATS: who held the baton when an attach had to wait.
+        static const bool stats = recomp_env("PARALLEL_STATS") != nullptr;
+        if (stats && g_baton < threads().size()) {
+            static uint64_t by_kind[8] = {}, waits = 0;
+            const GuestThread *h = threads()[g_baton];
+            const unsigned kind = (h->is_main ? 4u : 0u) | (h->blocked ? 2u : 0u) |
+                                  (h->wait_kind == W_DETACHED ? 1u : 0u);
+            ++by_kind[kind];
+            if (++waits % 2000 == 0) {
+                fprintf(stderr,
+                        "[sched] attach waits by holder: worker running %llu, worker blocked %llu, "
+                        "worker detached %llu, main running %llu, main blocked %llu, main "
+                        "detached %llu\n",
+                        (unsigned long long)by_kind[0], (unsigned long long)by_kind[2],
+                        (unsigned long long)(by_kind[1] + by_kind[3]),
+                        (unsigned long long)by_kind[4], (unsigned long long)by_kind[6],
+                        (unsigned long long)(by_kind[5] + by_kind[7]));
+                memset(by_kind, 0, sizeof by_kind);
+            }
+        }
+        __atomic_fetch_add(&g_attach_waiting, 1u, __ATOMIC_RELAXED);
+        // A holder asleep on deadlines has to look again; one running guest
+        // code hands over at its next checkpoint.
+        sched_notify_holder_locked();
+        if (g_baton < threads().size() && threads()[g_baton]->is_main) {
+            g_sched_m.unlock(); // the host's wake may take locks of its own
+            wake_host_if_asleep();
+            g_sched_m.lock();
+        }
+        while (g_baton != me->index) {
+            const size_t h = g_baton;
+            if (h >= threads().size() || threads()[h]->finished ||
+                (threads()[h]->wait_kind == W_DETACHED && threads()[h]->blocked)) {
+                g_baton = me->index; // stranded on a thread that is not using it
+                break;
+            }
+            sched_wait_locked(me->index, 0.0, HOST_IDLE_BATON_SLICE);
+        }
+        __atomic_fetch_sub(&g_attach_waiting, 1u, __ATOMIC_RELAXED);
+    }
+    me->last_yield = sched_now();
+    parallel_stats_locked(ended - t_detached_at, me->last_yield - ended);
+    g_sched_m.unlock();
+    if (g_exit_requested)
+        thread_finish_exit_process();
+}
+
 // The guest stack pointers of this thread's open sched_atomic_enter stretches,
 // innermost last. Nesting deeper than this is not tracked, and not needed.
 const uint32_t SCHED_ATOMIC_MAX = 8;
-__thread uint32_t t_atomic = 0;
 __thread uint32_t t_atomic_esp[SCHED_ATOMIC_MAX];
 void sched_atomic_enter(uint32_t esp) {
     if (t_atomic < SCHED_ATOMIC_MAX)
@@ -2822,11 +3707,29 @@ void sched_checkpoint() {
         apply_host_signals_locked();
         g_sched_m.unlock();
     }
+    // Nobody runs guest code under the baton for long in parallel mode, but a
+    // thread that holds it between imports (the run thread, or one not running
+    // free) hands it over to whoever queued. Asked first: with nobody queued,
+    // the usual case, this costs no thread-local.
+    if (parallel_threads() && !__atomic_load_n(&g_baton_waiting, __ATOMIC_RELAXED))
+        return;
     if (threads().size() < 2 || t_atomic)
+        return;
+    if (parallel_threads()) {
+        guest_yield();
+        return;
+    }
+    // A thread ending a parallel stretch is waiting for the baton: hand it
+    // over now rather than at the end of the slice.
+    const bool waiting = __atomic_load_n(&g_attach_waiting, __ATOMIC_RELAXED) != 0;
+    // The clock read costs more than the rest of this check, and imports come
+    // far more often than once a slice: look at it every eighth call.
+    static __thread uint32_t calls = 0;
+    if (++calls & 7u && !waiting)
         return;
     GuestThread *me = threads()[t_self];
     double now = sched_now();
-    if (now - me->last_yield < SCHED_SLICE_SECONDS)
+    if (now - me->last_yield < SCHED_SLICE_SECONDS && !waiting)
         return;
     me->last_yield = now;
     guest_yield();
@@ -2839,7 +3742,29 @@ namespace {
 // whole timeout.
 void sched_wake_all() {
     g_sched_m.lock();
-    g_sched_cv.notify_all();
+    sched_notify_holder_locked();
+    g_sched_m.unlock();
+}
+
+// An object became available. With threads in parallel only those waiting on
+// it can be released; waking every thread made each idle worker take
+// g_sched_m and look again, hundreds of times a frame, in the way of the one
+// thread the signal was for. A duplicate handle is the same value here.
+void sched_wake_handle(uint32_t h) {
+    if (!parallel_threads()) {
+        sched_wake_all();
+        return;
+    }
+    g_sched_m.lock();
+    for (GuestThread *t : threads()) {
+        if (!t->blocked || t->wait_kind != W_OBJECTS)
+            continue;
+        for (uint32_t i = 0; i < t->wait_n; ++i)
+            if (t->wait_h[i] == h) {
+                t->cv.notify_all();
+                break;
+            }
+    }
     g_sched_m.unlock();
 }
 
@@ -2851,8 +3776,67 @@ void pulse_event(HObj *o) {
         if (t->blocked && t->wait_kind == W_OBJECTS)
             sched_satisfy_locked(t);
     o->signalled = false;
-    g_sched_cv.notify_all();
+    sched_notify_holder_locked();
     g_sched_m.unlock();
+}
+
+// Windows wakes a sleeping thread on a tick of the system timer: every
+// 15.625 ms unless a program asks for finer ticks with timeBeginPeriod. A
+// worker that polls with Sleep(1) therefore runs about 64 times a second, not
+// a thousand. [game] timer_resolution_ms models that tick (0, the default,
+// wakes sleepers exactly on time); RECOMP_TIMER_RESOLUTION_MS overrides it.
+namespace {
+double default_timer_period() {
+    static const double ms = [] {
+#ifdef RECOMP_TIMER_RESOLUTION_MS
+        double p = RECOMP_TIMER_RESOLUTION_MS;
+#else
+        double p = 0.0;
+#endif
+        if (const char *v = recomp_env("TIMER_RESOLUTION_MS"))
+            p = strtod(v, nullptr);
+        return p >= 0 && p <= 1000 ? p : 0.0;
+    }();
+    return ms;
+}
+std::map<uint32_t, uint32_t> g_timer_requests; // timeBeginPeriod value -> count
+} // namespace
+double timer_period_ms() {
+    const double base = default_timer_period();
+    if (g_timer_requests.empty() || base == 0)
+        return base;
+    return std::min(base, (double)g_timer_requests.begin()->first);
+}
+// timeBeginPeriod/timeEndPeriod: the finest period any request asks for wins.
+bool timer_request(uint32_t ms, bool begin) {
+    if (ms < 1 || ms > 1000000)
+        return false;
+    if (begin) {
+        ++g_timer_requests[ms];
+        return true;
+    }
+    auto it = g_timer_requests.find(ms);
+    if (it == g_timer_requests.end())
+        return false;
+    if (!--it->second)
+        g_timer_requests.erase(it);
+    return true;
+}
+
+// [game] main_sleep1_us: how long the main thread's Sleep(1) lasts, 0 for the
+// whole millisecond. RECOMP_MAIN_SLEEP1_US overrides it.
+uint32_t main_sleep1_us() {
+    static const uint32_t us = [] {
+#ifdef RECOMP_MAIN_SLEEP1_US
+        uint32_t v = RECOMP_MAIN_SLEEP1_US;
+#else
+        uint32_t v = 0;
+#endif
+        if (const char *e = recomp_env("MAIN_SLEEP1_US"))
+            v = (uint32_t)strtoul(e, nullptr, 10);
+        return v <= 1000 ? v : 0u;
+    }();
+    return us;
 }
 
 void sched_sleep_ms(uint32_t ms) {
@@ -2862,12 +3846,27 @@ void sched_sleep_ms(uint32_t ms) {
         guest_yield();
         return;
     } // give up the rest of the slice
+    if (ms == 1 && me->is_main && main_sleep1_us()) {
+        g_sched_m.lock();
+        me->blocked = true;
+        me->wait_kind = W_NONE;
+        me->wait_n = 0;
+        me->has_deadline = true;
+        me->deadline = sched_now() + main_sleep1_us() / 1e6;
+        g_sched_m.unlock();
+        guest_block("sleep");
+        return;
+    }
+    // The first tick at or after the requested time.
+    const double period = timer_period_ms() / 1000.0;
+    const double wanted = sched_now() + (double)ms / 1000.0;
+    const double deadline = period > 0 ? std::ceil(wanted / period) * period : wanted;
     g_sched_m.lock();
     me->blocked = true;
     me->wait_kind = W_NONE;
     me->wait_n = 0;
     me->has_deadline = true;
-    me->deadline = sched_now() + (double)ms / 1000.0;
+    me->deadline = deadline;
     g_sched_m.unlock();
     guest_block("sleep");
 }
@@ -2936,9 +3935,14 @@ uint32_t sched_wait_objects(const uint32_t *handles_, uint32_t count, bool wait_
 
 void sched_enter_critsec(uint32_t cs) {
     GuestThread *me = cur_thread();
+    if (critsec_try_take(cs, me->id, false))
+        return;
     g_sched_m.lock();
-    if (critsec_available(cs, me->id)) {
-        critsec_take(cs, me->id);
+    // Counted before the last look: a Leave that clears the owner after that
+    // sees the count and wakes this thread under g_sched_m.
+    g_critsec_waiters.fetch_add(1, std::memory_order_seq_cst);
+    if (critsec_try_take(cs, me->id, true)) {
+        g_critsec_waiters.fetch_sub(1, std::memory_order_seq_cst);
         g_sched_m.unlock();
         return;
     }
@@ -2953,10 +3957,12 @@ void sched_enter_critsec(uint32_t cs) {
 
 bool sched_try_critsec(uint32_t cs) {
     GuestThread *me = cur_thread();
+    if (critsec_try_take(cs, me->id, false))
+        return true;
+    if (((cs + CS_OFF_OWNER) & 3) == 0)
+        return false; // aligned: the compare-and-swap was the whole answer
     g_sched_m.lock();
-    bool got = critsec_available(cs, me->id);
-    if (got)
-        critsec_take(cs, me->id);
+    const bool got = critsec_try_take(cs, me->id, true);
     g_sched_m.unlock();
     return got;
 }
@@ -2965,25 +3971,47 @@ void sched_leave_critsec(uint32_t cs) {
     if (!cs || !gm_valid(cs, 24))
         return;
     GuestThread *me = cur_thread();
-    g_sched_m.lock();
     if (rd32(cs + CS_OFF_OWNER) != me->id) {
         // Leaving a section this thread does not own is a guest bug; Windows
         // corrupts the section rather than diagnosing it, so say so once.
         log_once("critsec-not-owner",
                  "LeaveCriticalSection(%08x) from thread %u, which does not own it", cs, me->id);
-        g_sched_m.unlock();
         return;
     }
+    // Only the owner writes the counts, so a nested Leave needs no lock.
     uint32_t rec = rd32(cs + CS_OFF_RECURSION);
     if (rec)
         --rec;
     wr32(cs + CS_OFF_RECURSION, rec);
     wr32(cs + CS_OFF_LOCK_COUNT, rec ? rec - 1 : 0xffffffffu);
-    if (!rec) {
-        wr32(cs + CS_OFF_OWNER, 0);
-        g_sched_cv.notify_all();
+    if (rec)
+        return;
+    const bool aligned = ((cs + CS_OFF_OWNER) & 3) == 0;
+    if (aligned) {
+        __atomic_store_n(reinterpret_cast<uint32_t *>(g_mem + cs + CS_OFF_OWNER), 0u,
+                         __ATOMIC_SEQ_CST);
+        // Nobody is blocked on any section: nothing to wake.
+        if (parallel_threads() && g_critsec_waiters.load(std::memory_order_seq_cst) == 0)
+            return;
     }
+    g_sched_m.lock();
+    if (!aligned)
+        wr32(cs + CS_OFF_OWNER, 0);
+    if (parallel_threads()) {
+        for (GuestThread *t : threads())
+            if (t->blocked && t->wait_kind == W_CRITSEC && t->wait_cs == cs)
+                t->cv.notify_all();
+    } else {
+        sched_notify_holder_locked();
+    }
+    // Released without the baton (a detached thread): a holder asleep in
+    // the host's event wait as scheduler hears no condition variable, and
+    // a thread blocked on this section would wait out the slice.
+    const bool wake_host = t_detached && g_baton < threads().size() &&
+                           threads()[g_baton]->is_main && threads()[g_baton]->blocked;
     g_sched_m.unlock();
+    if (wake_host)
+        wake_host_if_asleep();
 }
 
 // Everything a guest thread must do before it may be seen as finished, run
@@ -3022,14 +4050,29 @@ void thread_run_exit_cleanup(GuestThread *t) {
 
 void *thread_host_main(void *arg) {
     GuestThread *t = (GuestThread *)arg;
+    // A guest thread does the game's work - with threads in parallel the main
+    // loop waits on its workers every frame - so it asks for the performance
+    // cores, as the main and render threads do. At the default class macOS
+    // may run it on an efficiency core, which a loaded machine makes likely.
+    os_thread_prefer_performance();
     t_self = t->index;
     t_is_guest = true;
     t_ctx = &t->ctx;
     t_id = t->id;
 
     g_sched_m.lock();
-    while (g_baton != t->index && !g_exit_requested)
-        g_sched_cv.wait(g_sched_m);
+    if (parallel_threads()) {
+        // Nothing schedules a thread here, so it honours its own suspend
+        // count: the CRT creates threads suspended and resumes them once their
+        // per-thread data is in place. ResumeThread wakes every waiter.
+        while (t->suspend_count > 0 && !g_exit_requested)
+            t->cv.wait_for(g_sched_m, std::chrono::duration<double>(0.05));
+        if (!g_exit_requested)
+            baton_acquire_locked(t->index);
+    } else {
+        while (g_baton != t->index && !g_exit_requested)
+            t->cv.wait(g_sched_m);
+    }
     bool exiting = g_exit_requested;
     g_sched_m.unlock();
     // Created before the exit, first scheduled after it: Windows would never
@@ -3056,10 +4099,13 @@ void *thread_host_main(void *arg) {
         param = o->thread_param;
     }
     uint32_t result = 0;
-    if (setjmp(t->exit_jmp) == 0)
+    if (setjmp(t->exit_jmp) == 0) {
+        sched_run_free_begin();
         result = guest_call(&t->ctx, start, param);
-    else
+    } else {
         result = t->exit_code;
+    }
+    sched_run_free_end(); // the exit below needs the baton
 
     // Before anything is published: this thread still holds the baton here.
     thread_run_exit_cleanup(t);
@@ -3085,6 +4131,13 @@ void thread_finish_exit_process() {
     if (me->is_main) {
         g_exited = true;
         g_exit_code = g_exit_requested_code;
+        if (parallel_threads()) {
+            // Free workers end at their next call into the runtime; parked
+            // ones have to be woken to do it.
+            g_sched_m.lock();
+            sched_notify_all_locked();
+            g_sched_m.unlock();
+        }
         // The request is consumed here: the main thread is performing it, and
         // leaving it set would send this thread back into this function the
         // next time it reached a scheduling point.
@@ -3125,7 +4178,7 @@ void publish_process_exit(uint32_t code) {
     g_sched_m.lock();
     g_exit_requested = true;
     g_exit_requested_code = code;
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -3137,7 +4190,7 @@ bool request_process_exit(uint32_t code) {
     g_exit_requested_code = code;
     // Wake anything parked: the main thread may be inside an indefinite wait,
     // and it is the only thread that can perform the exit.
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
     thread_finish_exit_process();
     return true;
@@ -3226,17 +4279,26 @@ void run_thread_body(X86 *c, uint32_t h) {
 // Starts a cooperative thread.  It does not run yet: CreateThread returns to
 // its caller first, exactly as on Windows, and the new thread gets the baton
 // the first time somebody yields.
-bool thread_spawn(uint32_t h) {
+// The suspend count is in place before the host thread exists: with threads
+// in parallel it starts the moment it is created.
+bool thread_spawn(uint32_t h, int32_t suspend_count) {
     cur_thread(); // main is threads()[0]
     GuestThread *t = new GuestThread();
     t->index = threads().size();
     t->handle = h;
     t->id = g_next_thread_id++;
+    t->suspend_count = suspend_count;
     if (!thread_prepare_context(t)) {
         delete t;
         return false;
     }
+    if (threads().size() >= MAX_GUEST_THREADS) {
+        delete t;
+        return false;
+    }
+    g_sched_m.lock();
     threads().push_back(t);
+    g_sched_m.unlock();
     OsThread *host = os_thread_create(thread_host_main, t, 0);
     if (!host) {
         threads().pop_back();
@@ -3284,7 +4346,10 @@ void k_CreateThread(X86 *c) {
         return;
     }
 
-    if (!thread_spawn(h)) {
+    const bool suspended = (flags & 0x00000004u) != 0; // CREATE_SUSPENDED
+    if (suspended)
+        handles()[h].thread_suspended = true;
+    if (!thread_spawn(h, suspended ? 1 : 0)) {
         LOGW("CreateThread(%08x): no context available, reporting failure", start);
         handles()[h].exit_code = 0;
         handles()[h].thread_ran = true;
@@ -3293,10 +4358,6 @@ void k_CreateThread(X86 *c) {
         return;
     }
     GuestThread *t = threads().back();
-    if (flags & 0x00000004u) { // CREATE_SUSPENDED
-        t->suspend_count = 1;
-        handles()[h].thread_suspended = true;
-    }
     handles()[h].thread_ran = true; // it exists; it is not a stub
     if (ptid)
         wr32(ptid, t->id);
@@ -3370,7 +4431,7 @@ void k_ResumeThread(X86 *c) {
             --t->suspend_count;
         o->thread_suspended = t->suspend_count > 0;
         if (!t->suspend_count)
-            g_sched_cv.notify_all();
+            sched_notify_holder_locked();
         g_sched_m.unlock();
         set_eax(c, (uint32_t)was);
         return;
@@ -3425,6 +4486,11 @@ void k_GetThreadPriority(X86 *c) {
 }
 void k_SetThreadPriority(X86 *c) {
     set_eax(c, 1);
+}
+void k_SetThreadPriorityBoost(X86 *c) {
+    // The cooperative scheduler does not model Windows dynamic boosts.
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED_);
+    set_eax(c, 0);
 }
 
 void k_ExitProcess(X86 *c) {
@@ -3607,7 +4673,7 @@ void k_RaiseException(X86 *c) {
              rd32(c->r[R_ESP]), frames.c_str());
     }
     if (recomp_seh_raise(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)))
-        return; // only the testing runtime can return from an unhandled raise
+        return; // handled continuable software exception, or the test hook
     LOGW("RaiseException(code=%08x flags=%08x nargs=%u args=%08x) at ESP=%08x: "
          "unhandled, aborting",
          arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), c->r[R_ESP]);
@@ -3854,6 +4920,17 @@ void k_LCMapStringW(X86 *c) {
     set_eax(c, n);
 }
 
+void k_lstrcmpiA(X86 *c) {
+    uint32_t left = arg(c, 0), right = arg(c, 1);
+    if (!left || !right || !gm_valid(left, 1) || !gm_valid(right, 1)) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string a = gm_str(left), b = gm_str(right);
+    int result = os_strcasecmp(a.c_str(), b.c_str());
+    set_eax(c, result < 0 ? uint32_t(-1) : result > 0 ? 1u : 0u);
+}
+
 void k_CompareStringA(X86 *c) {
     uint32_t flags = arg(c, 1);
     int32_t l1 = (int32_t)arg(c, 3), l2 = (int32_t)arg(c, 5);
@@ -3886,29 +4963,132 @@ void k_CompareStringW(X86 *c) {
     set_eax(c, r < 0 ? 1 : r == 0 ? 2 : 3);
 }
 
-// A minimal en-US locale: the CRT asks for decimal separators and date order.
+// The en-US locale, by LCTYPE.  The CRT asks for separators and date order;
+// STLport builds the default name "English_United States.1252" from the
+// English names and code page, then finds the LCID again by matching the
+// enumerated locales' English, abbreviated and ISO names against it.
 const char *locale_info(uint32_t lctype) {
-    switch (lctype & 0xffff) {
+    static const char *const days[] = {"Monday", "Tuesday",  "Wednesday", "Thursday",
+                                       "Friday", "Saturday", "Sunday"};
+    static const char *const months[] = {"January",   "February", "March",    "April",
+                                         "May",       "June",     "July",     "August",
+                                         "September", "October",  "November", "December"};
+    static char abbrev[4];
+    uint32_t t = lctype & 0xffff;
+    if (t >= 0x2a && t <= 0x30)
+        return days[t - 0x2a]; // LOCALE_SDAYNAME1..7
+    if (t >= 0x31 && t <= 0x37) {
+        snprintf(abbrev, sizeof(abbrev), "%.3s", days[t - 0x31]); // LOCALE_SABBREVDAYNAME1..7
+        return abbrev;
+    }
+    if (t >= 0x38 && t <= 0x43)
+        return months[t - 0x38]; // LOCALE_SMONTHNAME1..12
+    if (t >= 0x44 && t <= 0x4f) {
+        snprintf(abbrev, sizeof(abbrev), "%.3s", months[t - 0x44]); // LOCALE_SABBREVMONTHNAME
+        return abbrev;
+    }
+    switch (t) {
+    case 0x0001:
+        return "0409"; // LOCALE_ILANGUAGE
     case 0x0002:
         return "en-US"; // LOCALE_SLANGUAGE (abbreviated)
+    case 0x0003:
+        return "ENU"; // LOCALE_SABBREVLANGNAME
+    case 0x0004:
+        return "English"; // LOCALE_SNATIVELANGNAME
+    case 0x0005:
+    case 0x000a:
+        return "1"; // LOCALE_ICOUNTRY, LOCALE_IDEFAULTCOUNTRY
+    case 0x0006:
+    case 0x0008:
+    case 0x1002:
+        return "United States"; // LOCALE_SCOUNTRY, SNATIVECTRYNAME, SENGCOUNTRY
+    case 0x0007:
+        return "USA"; // LOCALE_SABBREVCTRYNAME
+    case 0x0009:
+        return "0409"; // LOCALE_IDEFAULTLANGUAGE
+    case 0x000b:
+        return "437"; // LOCALE_IDEFAULTCODEPAGE (OEM)
+    case 0x000c:
+        return ","; // LOCALE_SLIST
+    case 0x000d:
+        return "1"; // LOCALE_IMEASURE (US)
     case 0x000e:
-        return "."; // LOCALE_SDECIMAL
+    case 0x0016:
+        return "."; // LOCALE_SDECIMAL, LOCALE_SMONDECIMALSEP
     case 0x000f:
-        return ","; // LOCALE_STHOUSAND
+    case 0x0017:
+        return ","; // LOCALE_STHOUSAND, LOCALE_SMONTHOUSANDSEP
+    case 0x0010:
+    case 0x0018:
+        return "3;0"; // LOCALE_SGROUPING, LOCALE_SMONGROUPING
+    case 0x0011:
+    case 0x0019:
+    case 0x001a:
+        return "2"; // LOCALE_IDIGITS, ICURRDIGITS, IINTLCURRDIGITS
+    case 0x0012:
+        return "1"; // LOCALE_ILZERO
+    case 0x0013:
+        return "0123456789"; // LOCALE_SNATIVEDIGITS
     case 0x0014:
         return "$"; // LOCALE_SCURRENCY
+    case 0x0015:
+        return "USD"; // LOCALE_SINTLSYMBOL
+    case 0x001b:
+    case 0x001c:
+        return "0"; // LOCALE_ICURRENCY, LOCALE_INEGCURR
     case 0x001d:
         return "/"; // LOCALE_SDATE
     case 0x001e:
         return ":"; // LOCALE_STIME
+    case 0x001f:
+        return "M/d/yyyy"; // LOCALE_SSHORTDATE
+    case 0x0020:
+        return "dddd, MMMM dd, yyyy"; // LOCALE_SLONGDATE
     case 0x0021:
-        return "0"; // LOCALE_IDATE (MDY)
+    case 0x0022:
+    case 0x0023:
+        return "0"; // LOCALE_IDATE, ILDATE (MDY), ITIME (12-hour)
+    case 0x0024:
+        return "1"; // LOCALE_ICENTURY
     case 0x0025:
-        return "M/d/yy"; // LOCALE_SSHORTDATE
+    case 0x0026:
+    case 0x0027:
+        return "0"; // LOCALE_ITLZERO, IDAYLZERO, IMONLZERO
     case 0x0028:
+        return "AM"; // LOCALE_S1159
+    case 0x0029:
+        return "PM"; // LOCALE_S2359
+    case 0x0050:
+        return ""; // LOCALE_SPOSITIVESIGN
+    case 0x0051:
+        return "-"; // LOCALE_SNEGATIVESIGN
+    case 0x0052:
+        return "3"; // LOCALE_IPOSSIGNPOSN
+    case 0x0053:
+        return "0"; // LOCALE_INEGSIGNPOSN
+    case 0x0054:
+    case 0x0056:
+        return "1"; // LOCALE_IPOSSYMPRECEDES, INEGSYMPRECEDES
+    case 0x0055:
+    case 0x0057:
+        return "0"; // LOCALE_IPOSSEPBYSPACE, INEGSEPBYSPACE
+    case 0x0059:
+        return "en"; // LOCALE_SISO639LANGNAME
+    case 0x005a:
+        return "US"; // LOCALE_SISO3166CTRYNAME
+    case 0x1001:
+        return "English"; // LOCALE_SENGLANGUAGE
+    case 0x1003:
         return "h:mm:ss tt"; // LOCALE_STIMEFORMAT
     case 0x1004:
         return "1252"; // LOCALE_IDEFAULTANSICODEPAGE
+    case 0x1009:
+        return "6"; // LOCALE_IFIRSTDAYOFWEEK (Sunday)
+    case 0x100c:
+        return "0"; // LOCALE_IFIRSTWEEKOFYEAR
+    case 0x1011:
+        return "10000"; // LOCALE_IDEFAULTMACCODEPAGE
     default:
         return "";
     }
@@ -3935,9 +5115,26 @@ void k_IsValidLocale(X86 *c) {
     uint32_t lcid = arg(c, 0);
     set_eax(c, (lcid == 0x0409 || lcid == 0x0009 || lcid == 0x0400 || lcid == 0x0800) ? 1 : 0);
 }
+// EnumSystemLocalesA(proc, flags): the one installed locale, as the eight
+// hex digits of its LCID.  STLport's name lookup matches inside the callback
+// and fails to build any named locale when it never runs.
 void k_EnumSystemLocalesA(X86 *c) {
-    // The CRT enumerates to find a locale matching a name it was given; with
-    // none offered it falls back to the default, so no callback is made.
+    uint32_t callback = arg(c, 0);
+    if (!callback) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    static const char name[] = "00000409";
+    uint32_t tmp = heap_alloc(sizeof(name), true);
+    if (!tmp) {
+        set_last_error(8);
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_str(tmp, name, sizeof(name));
+    guest_call(c, callback, tmp);
+    heap_free(tmp);
     set_eax(c, 1);
 }
 
@@ -3956,19 +5153,24 @@ void k_GetLogicalDrives(X86 *c) {
     set_eax(c, 0x4);
 }
 
+// A 32-bit process's 2 GB, or the arena when the game has more.
+uint32_t total_virtual() {
+    return std::max(0x7ffe0000u, (uint32_t)GUEST_SIZE);
+}
+
 void k_GlobalMemoryStatus(X86 *c) {
     uint32_t p = arg(c, 0);
     if (!p)
         return;
     const uint32_t mb = 1024u * 1024u;
-    wr32(p + 0, 32);           // dwLength
-    wr32(p + 4, 25);           // dwMemoryLoad, percent
-    wr32(p + 8, 512u * mb);    // dwTotalPhys
-    wr32(p + 12, 384u * mb);   // dwAvailPhys
-    wr32(p + 16, 1024u * mb);  // dwTotalPageFile
-    wr32(p + 20, 768u * mb);   // dwAvailPageFile
-    wr32(p + 24, 0x7ffe0000u); // dwTotalVirtual
-    wr32(p + 28, 0x60000000u); // dwAvailVirtual
+    wr32(p + 0, 32);                             // dwLength
+    wr32(p + 4, 25);                             // dwMemoryLoad, percent
+    wr32(p + 8, 512u * mb);                      // dwTotalPhys
+    wr32(p + 12, 384u * mb);                     // dwAvailPhys
+    wr32(p + 16, 1024u * mb);                    // dwTotalPageFile
+    wr32(p + 20, 768u * mb);                     // dwAvailPageFile
+    wr32(p + 24, total_virtual());               // dwTotalVirtual
+    wr32(p + 28, total_virtual() - 0x1ffe0000u); // dwAvailVirtual
 }
 
 void k_GetLocaleInfoA(X86 *c) {
@@ -4121,6 +5323,27 @@ bool sched_drive_until_stopped(double timeout_seconds) {
     t->wait_n = 0;
 
     // Take the baton the ordinary way: wait for whoever holds it to yield.
+    if (parallel_threads()) {
+        // Workers end on their own at their next call into the runtime; they
+        // need the baton free to do it.
+        if (g_baton == me)
+            baton_release_locked();
+        sched_notify_all_locked();
+        while (!sched_guest_threads_stopped_locked() && sched_now() < until) {
+            g_sched_m.unlock();
+            os_sleep_us(1000);
+            g_sched_m.lock();
+        }
+        const bool stopped = sched_guest_threads_stopped_locked();
+        if (g_baton == NO_THREAD || g_baton >= threads().size() || threads()[g_baton]->finished)
+            g_baton = me;
+        t->blocked = false;
+        t->has_deadline = false;
+        g_drive_was_finished = was_finished;
+        g_drive_open = true;
+        g_sched_m.unlock();
+        return stopped;
+    }
     while (g_baton != me && !sched_guest_threads_stopped_locked()) {
         if (sched_now() >= until)
             break;
@@ -4211,7 +5434,7 @@ void sched_drive_release(void) {
             } else {
                 g_baton = NO_THREAD;
             }
-            g_sched_cv.notify_all();
+            sched_notify_holder_locked();
         }
     }
     g_sched_m.unlock();
@@ -4421,7 +5644,7 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
         std::string host_dir = dirpart.empty() ? win32_host_path_op(".", WIN32_FILE_LIST)
                                                : win32_host_path_op(dirpart, WIN32_FILE_LIST);
         if (host_dir.empty()) {
-            handles().erase(h);
+            handle_erase(h);
             set_last_error(ERROR_PATH_NOT_FOUND_);
             set_eax(c, INVALID_HANDLE_VALUE_);
             return;
@@ -4434,7 +5657,7 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
             }
     }
     if (o.matches.empty()) {
-        handles().erase(h);
+        handle_erase(h);
         set_last_error(ERROR_FILE_NOT_FOUND_);
         set_eax(c, INVALID_HANDLE_VALUE_);
         return;
@@ -4454,6 +5677,10 @@ void find_next(X86 *c, bool wide) {
     fill_find_data(arg(c, 1), o->match_paths[o->find_pos], o->matches[o->find_pos], wide);
     ++o->find_pos;
     set_eax(c, 1);
+}
+
+std::string current_directory_named() {
+    return g_cur_dir;
 }
 
 std::string full_path_named(const std::string &name) {
@@ -4689,10 +5916,10 @@ void k_GetPriorityClass(X86 *c) {
 void k_GetProcessAffinityMask(X86 *c) {
     uint32_t proc = arg(c, 1), sys = arg(c, 2);
     if (proc)
-        wr32(proc, 1);
+        wr32(proc, processor_mask());
     if (sys)
-        wr32(sys, 1);
-    set_eax(c, 1); // one logical processor: the guest is single threaded here
+        wr32(sys, processor_mask());
+    set_eax(c, 1);
 }
 
 void k_GetSystemTimeAsFileTime(X86 *c) {
@@ -4719,15 +5946,15 @@ void k_GlobalMemoryStatusEx(X86 *c) {
         wr32(p + off, (uint32_t)v);
         wr32(p + off + 4, (uint32_t)(v >> 32));
     };
-    wr32(p + 0, 64);         // dwLength
-    wr32(p + 4, 25);         // dwMemoryLoad, percent
-    put64(8, 512ull * mb);   // ullTotalPhys
-    put64(16, 384ull * mb);  // ullAvailPhys
-    put64(24, 1024ull * mb); // ullTotalPageFile
-    put64(32, 768ull * mb);  // ullAvailPageFile
-    put64(40, 2047ull * mb); // ullTotalVirtual: a 32-bit process's 2 GB
-    put64(48, 1900ull * mb); // ullAvailVirtual
-    put64(56, 0);            // ullAvailExtendedVirtual is always zero
+    wr32(p + 0, 64);                          // dwLength
+    wr32(p + 4, 25);                          // dwMemoryLoad, percent
+    put64(8, 512ull * mb);                    // ullTotalPhys
+    put64(16, 384ull * mb);                   // ullAvailPhys
+    put64(24, 1024ull * mb);                  // ullTotalPageFile
+    put64(32, 768ull * mb);                   // ullAvailPageFile
+    put64(40, total_virtual());               // ullTotalVirtual
+    put64(48, total_virtual() - 147ull * mb); // ullAvailVirtual
+    put64(56, 0);                             // ullAvailExtendedVirtual is always zero
     set_eax(c, 1);
 }
 
@@ -4786,6 +6013,119 @@ void k_SleepEx(X86 *c) {
     set_eax(c, 0);
 }
 
+// What a detached thread calls instead of these shims: no baton, because the
+// state they touch is the thread's own or lives under g_sched_m.
+void k_EnterCriticalSection_free(X86 *c) {
+    if (!sched_try_critsec(arg(c, 0))) {
+        imports_free_decline(); // contended: block through the scheduler
+        return;
+    }
+    set_eax(c, 0);
+}
+void k_TryEnterCriticalSection_free(X86 *c) {
+    set_eax(c, sched_try_critsec(arg(c, 0)) ? 1 : 0);
+}
+void k_LeaveCriticalSection_free(X86 *c) {
+    sched_leave_critsec(arg(c, 0));
+    set_eax(c, 0);
+}
+// Sleep has nothing the guest can see but time: a thread without the baton
+// sleeps on the host directly. Sleep(0) yields the core.
+void k_Sleep_free(X86 *c) {
+    const uint32_t ms = arg(c, 0);
+    if (ms == 1 && sched_thread_is_main() && main_sleep1_us())
+        os_sleep_us(main_sleep1_us());
+    else if (ms)
+        os_sleep_us((uint64_t)ms * 1000u);
+    else
+        std::this_thread::yield();
+    set_eax(c, 0);
+}
+void k_GetTickCount_free(X86 *c) {
+    set_eax(c, host_millis_free());
+}
+void k_QueryPerformanceCounter_free(X86 *c) {
+    if (uint32_t p = arg(c, 0)) {
+        const uint64_t ticks = (uint64_t)host_millis_free() * 1000ull;
+        wr32(p, (uint32_t)ticks);
+        wr32(p + 4, (uint32_t)(ticks >> 32));
+    }
+    set_eax(c, 1);
+}
+// Counting suspensions of another thread needs the handle table (shared
+// lock) and g_sched_m; suspending itself has to block, so it declines.
+void k_SuspendThread_free(X86 *c) {
+    const uint32_t h = arg(c, 0);
+    HObj *o = handle_get(h, H_THREAD);
+    GuestThread *me = cur_thread();
+    if (!o || me->handle == h) {
+        imports_free_decline();
+        return;
+    }
+    g_sched_m.lock();
+    for (GuestThread *t : threads())
+        if (t->handle == h && t->spawned) {
+            const int32_t was = t->suspend_count++;
+            o->thread_suspended = true;
+            g_sched_m.unlock();
+            set_eax(c, (uint32_t)was);
+            return;
+        }
+    g_sched_m.unlock();
+    imports_free_decline();
+}
+void k_ResumeThread_free(X86 *c) {
+    const uint32_t h = arg(c, 0);
+    HObj *o = handle_get(h, H_THREAD);
+    if (!o) {
+        imports_free_decline();
+        return;
+    }
+    g_sched_m.lock();
+    for (GuestThread *t : threads())
+        if (t->handle == h && t->spawned) {
+            const int32_t was = t->suspend_count;
+            if (t->suspend_count > 0)
+                --t->suspend_count;
+            o->thread_suspended = t->suspend_count > 0;
+            if (!t->suspend_count)
+                sched_notify_holder_locked();
+            g_sched_m.unlock();
+            set_eax(c, (uint32_t)was);
+            return;
+        }
+    g_sched_m.unlock();
+    imports_free_decline();
+}
+
+struct MarkFreeShims {
+    MarkFreeShims() {
+        imports_mark_free(k_EnterCriticalSection, k_EnterCriticalSection_free);
+        imports_mark_free(k_TryEnterCriticalSection, k_TryEnterCriticalSection_free);
+        imports_mark_free(k_LeaveCriticalSection, k_LeaveCriticalSection_free);
+        imports_mark_free(k_GetTickCount, k_GetTickCount_free);
+        imports_mark_free(k_Sleep, k_Sleep_free);
+        imports_mark_free(k_QueryPerformanceCounter, k_QueryPerformanceCounter_free);
+        imports_mark_pure(k_InterlockedIncrement);
+        imports_mark_pure(k_InterlockedDecrement);
+        imports_mark_pure(k_InterlockedExchange);
+        imports_mark_pure(k_InterlockedExchangeAdd);
+        imports_mark_pure(k_InterlockedCompareExchange);
+        // A waiter looks at an event under g_sched_m, and the wake takes it,
+        // so neither needs the baton.
+        imports_mark_pure(k_SetEvent);
+        imports_mark_pure(k_ResetEvent);
+        imports_mark_pure(k_GetCurrentThreadId);
+        // The calling thread's own TLS slots and last error.
+        imports_mark_pure(k_TlsGetValue);
+        imports_mark_pure(k_TlsSetValue);
+        imports_mark_pure(k_GetLastError);
+        imports_mark_pure(k_SetLastError);
+        imports_mark_free(k_SuspendThread, k_SuspendThread_free);
+        imports_mark_free(k_ResumeThread, k_ResumeThread_free);
+    }
+} g_mark_free_shims;
+
 const ImportShim g_kernel32_shims[] = {
     // memory
     {"KERNEL32.dll", "HeapCreate", 3, k_HeapCreate},
@@ -4832,6 +6172,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetVolumeInformationA", 8, k_GetVolumeInformationA},
     {"KERNEL32.dll", "GetDiskFreeSpaceA", 5, k_GetDiskFreeSpaceA},
     {"KERNEL32.dll", "GetSystemDirectoryA", 2, k_GetSystemDirectoryA},
+    {"KERNEL32.dll", "GetWindowsDirectoryA", 2, k_GetWindowsDirectoryA},
     {"KERNEL32.dll", "GetLogicalDriveStringsA", 2, k_GetLogicalDriveStringsA},
     {"KERNEL32.dll", "GetDriveTypeA", 1, k_GetDriveTypeA},
     // modules and process state
@@ -4843,6 +6184,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "LoadLibraryW", 1, k_LoadLibraryW},
     {"KERNEL32.dll", "LoadLibraryExW", 3, k_LoadLibraryExW},
     {"KERNEL32.dll", "FreeLibrary", 1, k_FreeLibrary},
+    {"KERNEL32.dll", "DisableThreadLibraryCalls", 1, k_DisableThreadLibraryCalls},
+    {"KERNEL32.dll", "SetThreadExecutionState", 1, k_SetThreadExecutionState},
     {"KERNEL32.dll", "GetProcAddress", 2, k_GetProcAddress},
     {"KERNEL32.dll", "GetCommandLineA", 0, k_GetCommandLineA},
     {"KERNEL32.dll", "GetEnvironmentStrings", 0, k_GetEnvironmentStrings},
@@ -4902,7 +6245,31 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "FatalAppExitA", 2, nullptr},
     {"KERNEL32.dll", "GetDateFormatA", 6, nullptr},
     {"KERNEL32.dll", "GetTimeFormatA", 6, nullptr},
-    {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, nullptr},
+    {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, k_GetDiskFreeSpaceEx},
+    {"KERNEL32.dll", "GetDiskFreeSpaceExW", 4, k_GetDiskFreeSpaceEx},
+    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
+    {"KERNEL32.dll", "GetFileTime", 4, k_GetFileTime},
+    {"KERNEL32.dll", "GetFileInformationByHandle", 2, k_GetFileInformationByHandle},
+    {"KERNEL32.dll", "GetTempPathA", 2, k_GetTempPathA},
+    {"KERNEL32.dll", "GetTempPathW", 2, k_GetTempPathW},
+    {"KERNEL32.dll", "GetTempFileNameA", 4, k_GetTempFileNameA},
+    {"KERNEL32.dll", "GetTempFileNameW", 4, k_GetTempFileNameW},
+    {"KERNEL32.dll", "LocalFileTimeToFileTime", 2, k_LocalFileTimeToFileTime},
+    {"KERNEL32.dll", "FormatMessageA", 7, k_FormatMessageA},
+    {"KERNEL32.dll", "OpenThread", 3, k_unavailable_handle},
+    {"KERNEL32.dll", "GetThreadContext", 2, k_unavailable_handle},
+    {"KERNEL32.dll", "ReadProcessMemory", 5, k_unavailable_handle},
+    {"KERNEL32.dll", "GetExitCodeProcess", 2, k_unavailable_handle},
+    {"KERNEL32.dll", "CreatePipe", 4, k_unavailable_handle},
+    {"KERNEL32.dll", "PeekNamedPipe", 6, k_unavailable_handle},
+    {"KERNEL32.dll", "GetConsoleMode", 2, k_unavailable_handle},
+    {"KERNEL32.dll", "WriteConsoleA", 5, k_unavailable_handle},
+    {"KERNEL32.dll", "WriteConsoleW", 5, k_unavailable_handle},
+    {"KERNEL32.dll", "FindFirstChangeNotificationA", 3, k_FindFirstChangeNotificationA},
+    {"KERNEL32.dll", "FindNextChangeNotification", 1, k_unavailable_handle},
+    {"KERNEL32.dll", "FindCloseChangeNotification", 1, k_FindCloseChangeNotification},
+    {"KERNEL32.dll", "GetProcessHeaps", 2, k_GetProcessHeaps},
+    {"KERNEL32.dll", "HeapWalk", 2, k_HeapWalk},
     {"KERNEL32.dll", "GetLongPathNameA", 3, nullptr},
     {"KERNEL32.dll", "GetOverlappedResult", 4, nullptr},
     {"KERNEL32.dll", "HeapValidate", 3, nullptr},
@@ -4918,7 +6285,11 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "InterlockedIncrement", 1, k_InterlockedIncrement},
     {"KERNEL32.dll", "InterlockedDecrement", 1, k_InterlockedDecrement},
     {"KERNEL32.dll", "InterlockedExchange", 2, k_InterlockedExchange},
+    {"KERNEL32.dll", "InterlockedExchangeAdd", 2, k_InterlockedExchangeAdd},
+    {"KERNEL32.dll", "InterlockedCompareExchange", 3, k_InterlockedCompareExchange},
     {"KERNEL32.dll", "InitializeCriticalSection", 1, k_InitializeCriticalSection},
+    {"KERNEL32.dll", "InitializeCriticalSectionAndSpinCount", 2,
+     k_InitializeCriticalSectionAndSpinCount},
     {"KERNEL32.dll", "EnterCriticalSection", 1, k_EnterCriticalSection},
     {"KERNEL32.dll", "LeaveCriticalSection", 1, k_LeaveCriticalSection},
     {"KERNEL32.dll", "DeleteCriticalSection", 1, k_DeleteCriticalSection},
@@ -4928,6 +6299,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "CreateEventA", 4, k_CreateEventA},
     {"KERNEL32.dll", "ResetEvent", 1, k_ResetEvent},
     {"KERNEL32.dll", "CreateMutexA", 3, k_CreateMutexA},
+    {"KERNEL32.dll", "OpenMutexA", 3, k_OpenMutexA},
     {"KERNEL32.dll", "WaitForSingleObject", 2, k_WaitForSingleObject},
     {"KERNEL32.dll", "WaitForMultipleObjects", 4, k_WaitForMultipleObjects},
     // threads and process exit
@@ -4945,6 +6317,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetCurrentProcess", 0, k_GetCurrentProcess},
     {"KERNEL32.dll", "GetThreadPriority", 1, k_GetThreadPriority},
     {"KERNEL32.dll", "SetThreadPriority", 2, k_SetThreadPriority},
+    {"KERNEL32.dll", "SetThreadPriorityBoost", 2, k_SetThreadPriorityBoost},
     {"KERNEL32.dll", "ExitProcess", 1, k_ExitProcess},
     {"KERNEL32.dll", "TerminateProcess", 2, k_TerminateProcess},
     // exceptions
@@ -4986,6 +6359,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "LCMapStringA", 6, k_LCMapStringA},
     {"KERNEL32.dll", "LCMapStringW", 6, k_LCMapStringW},
     {"KERNEL32.dll", "CompareStringA", 6, k_CompareStringA},
+    {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
     {"KERNEL32.dll", "CompareStringW", 6, k_CompareStringW},
     {"KERNEL32.dll", "GetLocaleInfoA", 4, k_GetLocaleInfoA},
     {"KERNEL32.dll", "GetEnvironmentVariableA", 3, k_GetEnvironmentVariableA},
@@ -5000,3 +6374,11 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetLocaleInfoW", 4, k_GetLocaleInfoW},
 };
 const size_t g_kernel32_shim_count = sizeof(g_kernel32_shims) / sizeof(g_kernel32_shims[0]);
+
+// The scheduler's timer, for the multimedia timer imports in misc.cpp.
+double sched_timer_period_ms() {
+    return timer_period_ms();
+}
+bool sched_timer_request(uint32_t ms, bool begin) {
+    return timer_request(ms, begin);
+}

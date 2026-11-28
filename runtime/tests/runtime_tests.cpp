@@ -12,6 +12,7 @@
 #include "../loader.h"
 #include "../discovery.h"
 #include "../memory.h"
+#include "../kernel32_internal.h"
 #include "../win32.h"
 #include "../../platform/os.h"
 #include "game_config.h"
@@ -182,7 +183,7 @@ static bool pefile_sections(ExpectedImage &out, std::string &err) {
         "s.Misc_VirtualSize, s.SizeOfRawData, s.PointerToRawData, s.Characteristics)) for s in "
         "pe.sections];"
         "[print('IMPORT %x %s %s' % (i.address, d.dll.decode(), "
-        "i.name.decode() if i.name else 'ord%d' % i.ordinal)) "
+        "'ord%d' % i.ordinal if i.import_by_ordinal else i.name.decode())) "
         "for d in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []) for i in d.imports]"
         "\" 2>/dev/null";
     const char *cmd = cmd_s.c_str();
@@ -970,6 +971,89 @@ static void test_resumable_stacks() {
     heap_free(stacks);
 }
 
+static void test_allocator_index() {
+    std::map<uint32_t, uint32_t> live;
+    uint32_t slots[512] = {}, random = 0x729abcd1;
+    auto next = [&] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    bool addresses = true, metadata = true, zeros = true;
+    for (unsigned n = 0; n < 25000; ++n) {
+        unsigned slot = next() % 512;
+        if (slots[slot]) {
+            heap_free(slots[slot]);
+            live.erase(slots[slot]);
+            slots[slot] = 0;
+        } else {
+            uint32_t size = next() % 4097, alignment = 16u << (next() % 9);
+            uint32_t need = (std::max(1u, size) + 15) & ~15u;
+            uint64_t cursor = HEAP_BASE, expected = 0;
+            for (auto block : live) {
+                uint64_t aligned = (cursor + alignment - 1) & ~uint64_t(alignment - 1);
+                if (aligned + need <= block.first) {
+                    expected = aligned;
+                    break;
+                }
+                cursor = uint64_t(block.first) + block.second;
+            }
+            if (!expected) {
+                uint64_t aligned = (cursor + alignment - 1) & ~uint64_t(alignment - 1);
+                if (aligned + need <= HEAP_LIMIT)
+                    expected = aligned;
+            }
+            uint32_t actual = heap_alloc(size, true, alignment);
+            if (actual != expected || !actual) {
+                addresses = false;
+                break;
+            }
+            metadata &= heap_size(actual) == size;
+            for (uint32_t j = 0; j < need; ++j)
+                zeros &= rd8(actual + j) == 0;
+            memset(gm_ptr(actual), 0xa5, need);
+            slots[slot] = actual;
+            live[actual] = need;
+        }
+        if (n % 127 == 0)
+            metadata &= heap_check().empty();
+    }
+    check(addresses, "25,000 heap operations match an independent address-first-fit model");
+    check(metadata && zeros, "alignment, requested sizes, zeroing and both indexes survive churn");
+    for (auto block : live)
+        heap_free(block.first);
+    check(heap_check().empty() && heap_stats().free_blocks == 1, "random churn fully coalesces");
+    uint32_t a = heap_alloc(64), b = heap_alloc(64), c = heap_alloc(64);
+    memset(gm_ptr(a), 0xab, 64);
+    heap_free(b);
+    check(heap_realloc(a, 128, true) == a && rd8(a + 63) == 0xab && rd8(a + 64) == 0,
+          "reallocation grows into an indexed neighbour and zeros new bytes");
+    check(heap_realloc(a, 32) == a && heap_alloc(80) == a + 32,
+          "shrinking publishes a correctly indexed first-fit hole");
+    heap_free(a + 32);
+    heap_free(a);
+    heap_free(c);
+    check(heap_check().empty(), "reallocation keeps indexes and coalescing consistent");
+    std::vector<uint32_t> holes, guards;
+    for (unsigned n = 0; n < 12000; ++n) {
+        holes.push_back(heap_alloc(16));
+        guards.push_back(heap_alloc(16));
+    }
+    for (uint32_t p : holes)
+        heap_free(p);
+    const uint32_t tail = guards.back() + 16;
+    bool fragmented = true;
+    for (unsigned n = 0; n < 4000; ++n) {
+        uint32_t p = heap_alloc(64);
+        fragmented &= p == tail;
+        heap_free(p);
+    }
+    check(fragmented,
+          "4,000 larger requests skip 12,000 undersized holes without changing first fit");
+    for (uint32_t p : guards)
+        heap_free(p);
+    check(heap_check().empty() && heap_stats().free_blocks == 1, "fragmented heap fully coalesces");
+}
+
 static void test_allocator() {
     section("allocator");
     check(heap_check().empty(), "the heap starts consistent with %u used blocks",
@@ -1017,8 +1101,57 @@ static void test_allocator() {
     HeapStats s = heap_stats();
     check(s.free_bytes > 0xc000000, "free bytes %llu after the churn",
           (unsigned long long)s.free_bytes);
-    check(heap_alloc(0x0f000000) == 0, "an allocation larger than the arena fails cleanly");
+    uint32_t largest = 0;
+    for (const HeapRegion &r : heap_regions())
+        largest = std::max(largest, r.end - r.base);
+    check(heap_alloc(largest + 16) == 0,
+          "an allocation larger than every heap region fails cleanly");
+    // Above the import shims, up to the first auxiliary module, is heap too:
+    // a request the low arena could never hold lands there and frees back.
+    std::vector<HeapRegion> regions = heap_regions();
+    if (regions.size() > 1) {
+        check(regions[1].base == GUEST_SHIM_END && regions[1].end <= GUEST_SIZE,
+              "the high heap region is [%08x, %08x)", regions[1].base, regions[1].end);
+        uint32_t big = heap_alloc(HEAP_LIMIT - HEAP_BASE + 0x100000);
+        check(big >= GUEST_SHIM_END && big < regions[1].end,
+              "a request larger than the low arena is served at %08x", big);
+        check(heap_free(big) && heap_check().empty(), "it frees back without crossing regions");
+        check(!heap_add_region(regions[1].base + 0x1000, regions[1].base + 0x2000) &&
+                  !heap_add_region(HEAP_LIMIT, GUEST_SHIM_END),
+              "heap_add_region refuses ranges that overlap or touch a region");
+    }
     check(heap_alloc(0xffffffffu) == 0, "a 0xffffffff request is refused, not rounded to zero");
+    {
+        const uint32_t floor = heap_regions().back().end - 0x100000;
+        const std::vector<uint32_t> taken = heap_reserve_below(floor);
+        const uint32_t above = heap_alloc(32);
+        check(above >= floor && heap_check().empty(), "a heap floor moves allocations up: %08x",
+              above);
+        bool freed = heap_free(above);
+        for (uint32_t block : taken)
+            freed = heap_free(block) && freed;
+        check(freed && heap_check().empty(), "and everything it took frees back");
+    }
+    {
+        heap_set_top_down(true);
+        const uint32_t top = heap_regions().back().end;
+        const uint32_t high = heap_alloc(256, false, 64);
+        const uint32_t next = heap_alloc(32);
+        check(high && high + 256 <= top && top - high < 0x1000 && !(high & 63),
+              "top-down serves the top of the arena, aligned: %08x", high);
+        check(next && next < high && heap_check().empty(), "and works downward: %08x", next);
+        heap_set_top_down(false);
+        check(heap_free(next) && heap_free(high) && heap_check().empty(), "and frees back");
+    }
+    {
+        const auto around = arena_around_modules(
+            {{0x50000000, 0x5009a000}, {0x10000000, 0x10000800}}, 0x10000000, 0xf0000000);
+        check(around.size() == 2 && around[0].base == 0x10001000 && around[0].end == 0x50000000 &&
+                  around[1].base == 0x5009a000 && around[1].end == 0xf0000000,
+              "the heap continues above and between modules, on page boundaries");
+        const auto none = arena_around_modules({}, 0x10000000, 0x20000000);
+        check(none.size() == 1 && none[0].end == 0x20000000, "with no modules it is one region");
+    }
     uint32_t keep = heap_alloc(64);
     memset(g_mem + keep, 0x5a, 64);
     check(heap_realloc(keep, 0xffffffffu, true) == 0 && g_mem[keep] == 0x5a,
@@ -1399,6 +1532,112 @@ static void test_files(X86 *c) {
         call_import(c, "KERNEL32.dll", "CloseHandle", {ah});
 }
 
+// The rest of Anno 1404's import table: file metadata, temporary files, the
+// SHLWAPI path editors, wide formatting, and the services a sandboxed
+// process answers as unavailable. Each has a fixed stdcall count.
+static void test_late_imports(X86 *c) {
+    section("late imports: file metadata, temp files, paths, offline services");
+    uint32_t path = put_str(RECOMP_GUEST_ROOT "\\" RECOMP_EXECUTABLE);
+    uint32_t h =
+        call_import(c, "KERNEL32.dll", "CreateFileA", {path, 0x80000000u, 1, 0, 3, 0x80, 0});
+    if (check(h != 0xffffffffu, "the executable opens for metadata")) {
+        uint32_t high = scratch_block(4), size = scratch_block(8), times = scratch_block(24),
+                 info = scratch_block(52);
+        uint32_t low = call_import(c, "KERNEL32.dll", "GetFileSize", {h, high});
+        check(call_import(c, "KERNEL32.dll", "GetFileSizeEx", {h, size}) == 1 &&
+                  rd32(size) == low && rd32(size + 4) == rd32(high),
+              "GetFileSizeEx agrees with GetFileSize (%u bytes)", low);
+        check(call_import(c, "KERNEL32.dll", "GetFileTime", {h, times, 0, times + 16}) == 1 &&
+                  rd32(times + 20) >= 0x01c00000u,
+              "GetFileTime writes a FILETIME after 1990");
+        check(call_import(c, "KERNEL32.dll", "GetFileInformationByHandle", {h, info}) == 1 &&
+                  rd32(info + 36) == low && rd32(info + 40) == 1,
+              "GetFileInformationByHandle reports the size and one link");
+        call_import(c, "KERNEL32.dll", "CloseHandle", {h});
+    }
+    uint32_t avail = scratch_block(8);
+    check(call_import(c, "KERNEL32.dll", "GetDiskFreeSpaceExW", {0, avail, 0, 0}) == 1 &&
+              rd32(avail + 4) == 1,
+          "GetDiskFreeSpaceExW reports 4 GB available");
+
+    uint32_t temp = scratch_block(600);
+    uint32_t n = call_import(c, "KERNEL32.dll", "GetTempPathA", {300, temp});
+    std::string dir = gm_str(temp);
+    check(n == dir.size() && dir.rfind(RECOMP_GUEST_ROOT, 0) == 0 && dir.back() == '\\',
+          "GetTempPathA -> \"%s\"", dir.c_str());
+    check(call_import(c, "KERNEL32.dll", "GetTempPathA", {2, temp + 300}) == dir.size() + 1,
+          "GetTempPathA with a short buffer asks for the size including NUL");
+    uint32_t prefix = put_str("ann"), file = scratch_block(260);
+    uint32_t unique = call_import(c, "KERNEL32.dll", "GetTempFileNameA", {temp, prefix, 0, file});
+    std::string made = gm_str(file);
+    uint32_t attrs = call_import(c, "KERNEL32.dll", "GetFileAttributesA", {file});
+    check(unique != 0 && made.rfind(dir + "ann", 0) == 0 && attrs != 0xffffffffu,
+          "GetTempFileNameA creates \"%s\"", made.c_str());
+    call_import(c, "KERNEL32.dll", "DeleteFileA", {file});
+    check(call_import(c, "KERNEL32.dll", "GetTempFileNameA", {temp, prefix, 0x2a, file}) == 0x2a &&
+              gm_str(file) == dir + "ann2A.TMP",
+          "a given number only names the file: \"%s\"", gm_str(file).c_str());
+
+    uint32_t a = scratch_block(260);
+    gm_put_str(a, "C:\\Games", 260);
+    call_import(c, "SHLWAPI.dll", "PathAddBackslashA", {a});
+    check(gm_str(a) == "C:\\Games\\", "PathAddBackslashA -> \"%s\"", gm_str(a).c_str());
+    check(call_import(c, "SHLWAPI.dll", "PathAppendA", {a, put_str("\\Saves\\one.sav")}) == 1 &&
+              gm_str(a) == "C:\\Games\\Saves\\one.sav",
+          "PathAppendA -> \"%s\"", gm_str(a).c_str());
+    uint32_t w = scratch_block(520);
+    gm_put_wstr(w, "C:\\Games\\Saves\\one.sav", 260);
+    uint32_t ext = call_import(c, "SHLWAPI.dll", "PathFindExtensionW", {w});
+    check(gm_wstr(ext) == ".sav", "PathFindExtensionW points at \".sav\"");
+    check(call_import(c, "SHLWAPI.dll", "PathIsRelativeW", {w}) == 0, "a drive path is absolute");
+    check(call_import(c, "SHLWAPI.dll", "PathRemoveFileSpecW", {w}) == 1 &&
+              gm_wstr(w) == "C:\\Games\\Saves",
+          "PathRemoveFileSpecW -> \"%s\"", gm_wstr(w).c_str());
+    gm_put_wstr(w, "C:\\one", 260);
+    call_import(c, "SHLWAPI.dll", "PathRemoveFileSpecW", {w});
+    check(gm_wstr(w) == "C:\\", "removing the only component keeps the root");
+    gm_put_wstr(w, "C:\\a.b\\one.sav", 260);
+    call_import(c, "SHLWAPI.dll", "PathRemoveExtensionW", {w});
+    check(gm_wstr(w) == "C:\\a.b\\one", "PathRemoveExtensionW -> \"%s\"", gm_wstr(w).c_str());
+    call_import(c, "SHLWAPI.dll", "PathRemoveExtensionW", {w});
+    check(gm_wstr(w) == "C:\\a.b\\one", "a dot in a folder name is not an extension");
+    gm_put_wstr(w, "Saves\\one", 260);
+    check(call_import(c, "SHLWAPI.dll", "PathIsRelativeW", {w}) == 1, "a bare path is relative");
+
+    uint32_t fmt = scratch_block(128), out = scratch_block(256), text = scratch_block(64);
+    gm_put_wstr(fmt, "%s=%d %S", 64);
+    gm_put_wstr(text, "slot", 32);
+    uint32_t units = call_import(c, "USER32.dll", "wsprintfW", {out, fmt, text, 7, put_str("ok")});
+    check(gm_wstr(out) == "slot=7 ok" && units == 9, "wsprintfW -> \"%s\"", gm_wstr(out).c_str());
+    uint32_t layout = scratch_block(16);
+    check(call_import(c, "USER32.dll", "GetKeyboardLayoutNameA", {layout}) == 1 &&
+              gm_str(layout) == "00000409",
+          "GetKeyboardLayoutNameA is the US layout");
+    check(call_import(c, "GDI32.dll", "CreatePen", {0, 1, 0xff}) != 0, "CreatePen hands out a pen");
+
+    check(call_import(c, "WINHTTP.dll", "WinHttpOpen", {0, 0, 0, 0, 0}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 12029,
+          "WinHttpOpen fails offline with ERROR_WINHTTP_CANNOT_CONNECT");
+    uint32_t effect = scratch_block(4);
+    wr32(effect, 0xdeadbeef);
+    check(call_import(c, "d3dx10_40.dll", "D3DX10CreateEffectFromMemory",
+                      {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, effect, 0, 0}) == 0x80004001u &&
+              rd32(effect) == 0,
+          "D3DX10CreateEffectFromMemory is E_NOTIMPL with the effect cleared");
+    uint32_t message = scratch_block(64);
+    check(call_import(c, "KERNEL32.dll", "FormatMessageA", {0x1000, 0, 5, 0, message, 64, 0}) ==
+                  7 &&
+              gm_str(message) == "Error 5",
+          "FormatMessageA -> \"%s\"", gm_str(message).c_str());
+}
+
+// STLport's locale lookup: the enumerated name, collected by the callback.
+static std::vector<std::string> g_enumerated_locales;
+static void enum_locales_proc(X86 *c) {
+    g_enumerated_locales.push_back(gm_str(arg(c, 0)));
+    set_eax(c, 1);
+}
+
 // The imports a Visual C++ 6 CRT's start-up and a windowed game's first
 // frame reach before any DirectDraw: each has a fixed stdcall argument count
 // the trampoline must pop, which call_import checks through ESP.
@@ -1416,8 +1655,40 @@ static void test_boot_shims(X86 *c) {
           "IsValidCodePage knows the Windows code pages and refuses an invented one");
     check(call_import(c, "KERNEL32.dll", "IsValidLocale", {0x0409, 1}) == 1,
           "IsValidLocale accepts en-US");
-    check(call_import(c, "KERNEL32.dll", "EnumSystemLocalesA", {0, 1}) == 1,
-          "EnumSystemLocalesA succeeds without calling back");
+    uint32_t name_size = scratch_block(4);
+    wr32(name_size, 2);
+    check(call_import(c, "KERNEL32.dll", "GetComputerNameA", {buf, name_size}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 111 && rd32(name_size) == 8,
+          "GetComputerNameA with a short buffer asks for the size including NUL");
+    wr32(name_size, 300);
+    check(call_import(c, "KERNEL32.dll", "GetComputerNameA", {buf, name_size}) == 1 &&
+              gm_str(buf) == "ANNO-PC" && rd32(name_size) == 7,
+          "GetComputerNameA -> \"%s\", length without NUL", gm_str(buf).c_str());
+    wr32(name_size, 300);
+    check(call_import(c, "KERNEL32.dll", "GetComputerNameW", {buf, name_size}) == 1 &&
+              gm_wstr(buf) == "ANNO-PC" && rd32(name_size) == 7,
+          "GetComputerNameW -> \"%s\", length in characters", gm_wstr(buf).c_str());
+    uint32_t enum_proc = imports_alloc_trampoline("test", "enum_locales", enum_locales_proc, 1);
+    g_enumerated_locales.clear();
+    check(call_import(c, "KERNEL32.dll", "EnumSystemLocalesA", {enum_proc, 1}) == 1 &&
+              g_enumerated_locales == std::vector<std::string>{"00000409"},
+          "EnumSystemLocalesA calls back once with en-US's LCID in hex");
+    // STLport rebuilds the default locale's name from these and matches it
+    // back to an LCID; an empty answer makes every std::locale throw.
+    const struct {
+        uint32_t lctype;
+        const char *value;
+    } locale_answers[] = {{0x1001, "English"}, {0x1002, "United States"},
+                          {0x1004, "1252"},    {0x0003, "ENU"},
+                          {0x0059, "en"},      {0x005a, "US"},
+                          {0x000b, "437"},     {0x001f, "M/d/yyyy"},
+                          {0x0028, "AM"},      {0x0038, "January"},
+                          {0x0031, "Mon"}};
+    for (const auto &a : locale_answers) {
+        uint32_t n = call_import(c, "KERNEL32.dll", "GetLocaleInfoA", {0x0400, a.lctype, buf, 300});
+        check(n == strlen(a.value) + 1 && gm_str(buf) == a.value,
+              "GetLocaleInfoA(0x%04x) -> \"%s\"", a.lctype, gm_str(buf).c_str());
+    }
     uint32_t path = scratch_block(260);
     check(call_import(c, "SHELL32.dll", "SHGetSpecialFolderPathA", {0, path, 5, 0}) == 1 &&
               gm_str(path).rfind(RECOMP_GUEST_ROOT, 0) == 0 &&
@@ -2075,6 +2346,7 @@ extern "C" int mods_display_fps() {
 }
 
 static void test_native_draw_waits(X86 *c) {
+#if RECOMP_MODS_BUILTIN_POPULOUS
     section("native cap replaces both original draw waits without changing simulation time");
     // These are synthetic shim calls, so even unused configured sites can
     // exercise the clock hook without executing the image's draw loop.
@@ -2157,6 +2429,11 @@ static void test_native_draw_waits(X86 *c) {
     wr8(canaries + 4, old_flags);
     for (int i = 0; i < 5; ++i)
         wr32(addresses[i], saved[i]);
+#else
+    (void)c;
+    printf("  [SKIP] no built-in frame-pacing integration for this game\n");
+    ++g_skips;
+#endif
 }
 
 static uint32_t g_callback_hits = 0;
@@ -2330,7 +2607,16 @@ static void test_windows(X86 *c) {
           "SetFocus returns the window that had focus");
     check(call_import(c, "USER32.dll", "GetMenu", {hwnd}) == 0, "GetMenu: no menu");
     check(call_import(c, "USER32.dll", "IsIconic", {hwnd}) == 0, "IsIconic: never minimised");
-    check(call_import(c, "USER32.dll", "SetForegroundWindow", {hwnd}) == 1, "SetForegroundWindow");
+    static uint32_t requested_hwnd = 0;
+    requested_hwnd = 0;
+    host_set_window_activation_callback(+[](uint32_t h) { requested_hwnd = h; });
+    check(call_import(c, "USER32.dll", "SetForegroundWindow", {hwnd}) == 1 &&
+              requested_hwnd == hwnd,
+          "SetForegroundWindow requests actual host activation");
+    requested_hwnd = 0;
+    check(call_import(c, "USER32.dll", "SetForegroundWindow", {0xdeadbeef}) == 0 && !requested_hwnd,
+          "invalid foreground windows never request host activation");
+    host_set_window_activation_callback(nullptr);
     check(call_import(c, "USER32.dll", "SetActiveWindow", {hwnd}) == hwnd,
           "SetActiveWindow returns the previous");
     check(call_import(c, "USER32.dll", "OpenIcon", {hwnd}) == 1, "OpenIcon");
@@ -2511,11 +2797,35 @@ static void fake_exiting_thread(X86 *c) {
 // thread that never runs fails the test instead of hanging it. One poll is a
 // scheduling point but promises nothing about WHICH thread ran, exactly as on
 // Windows, so a caller that wants a particular thread has to keep asking.
+static double wall_seconds();
+
+// Some contracts belong to the cooperative scheduler alone: the baton handed
+// on at every yield, stretches that give it up, a driver that runs workers.
+// With threads in parallel there is nothing to hand on, so they are skipped.
+static bool cooperative_only(const char *what) {
+    const char *mode = recomp_env("THREADING");
+    if (!mode || strcmp(mode, "parallel") != 0)
+        return false;
+    printf("  [SKIP] %s: cooperative scheduling only\n", what);
+    ++g_skips;
+    return true;
+}
+
+// Cooperatively each poll hands the thread a slice, so a count is enough.
+// With threads in parallel a poll does not wait for the thread at all, which
+// may not have started yet: past the count it keeps polling for up to 2 s.
 static uint32_t poll_exit_code(X86 *c, uint32_t th, uint32_t pcode, int max_polls) {
     for (int i = 0; i < max_polls; ++i) {
         call_import(c, "KERNEL32.dll", "GetExitCodeThread", {th, pcode});
         if (rd32(pcode) != 0x103)
             return rd32(pcode);
+    }
+    const double t0 = wall_seconds();
+    while (wall_seconds() - t0 < 2.0) {
+        call_import(c, "KERNEL32.dll", "Sleep", {1});
+        call_import(c, "KERNEL32.dll", "GetExitCodeThread", {th, pcode});
+        if (rd32(pcode) != 0x103)
+            break;
     }
     return rd32(pcode);
 }
@@ -2888,6 +3198,50 @@ static void test_pulse_events(X86 *c) {
           "a pulse with nobody waiting signals nothing");
 }
 
+// A worker in a parallel stretch: it gives the baton up and keeps running,
+// so the run thread's counter advances while this thread spins. An import in
+// the middle takes the baton back and gives it up again; attaching ends with
+// the baton held.
+static volatile uint32_t g_par_main_ticks = 0;
+static volatile uint32_t g_par_seen = 0, g_par_done = 0;
+static bool g_par_detached = false, g_par_after_import = false, g_par_held = false;
+static void parallel_worker_thread(X86 *c) {
+    g_par_detached = sched_detach();
+    const uint32_t start = g_par_main_ticks;
+    const double t0 = wall_seconds();
+    while (wall_seconds() - t0 < 0.05) {
+    }
+    g_par_seen = g_par_main_ticks - start;
+    call_import(c, "KERNEL32.dll", "GetTickCount", {});
+    g_par_after_import = sched_thread_detached();
+    sched_attach();
+    g_par_held = sched_holds_baton() && !sched_thread_detached();
+    g_par_done = 1;
+    set_eax(c, 0);
+}
+
+static void test_parallel_stretch(X86 *c) {
+    section("parallel stretches");
+    if (cooperative_only("parallel stretches"))
+        return;
+    uint32_t code = scratch_block(4);
+    uint32_t fn = imports_alloc_trampoline("test", "parallel_worker", parallel_worker_thread, 1);
+    g_par_done = 0;
+    uint32_t th = call_import(c, "KERNEL32.dll", "CreateThread", {0, 0, fn, 0, 0, 0});
+    const double t0 = wall_seconds();
+    while (!g_par_done && wall_seconds() - t0 < 2.0) {
+        ++g_par_main_ticks;
+        call_import(c, "KERNEL32.dll", "GetTickCount", {});
+    }
+    poll_exit_code(c, th, code, 400);
+    check(g_par_done == 1, "the detached worker finished");
+    check(g_par_detached, "a worker holding the baton may detach");
+    check(g_par_seen > 0, "the run thread kept running while it spun (%u passes)", g_par_seen);
+    check(g_par_after_import, "an import inside the stretch gave the baton up again");
+    check(g_par_held, "attaching ends the stretch holding the baton");
+    check(!sched_detach(), "the run thread may not detach");
+}
+
 static void test_scheduling(X86 *c) {
     section("cooperative scheduling contracts");
     uint32_t pcode = scratch_block(4);
@@ -3156,10 +3510,26 @@ static void test_scheduling(X86 *c) {
         uint32_t svc2 = imports_alloc_trampoline("test", "service_thread2", fake_service_thread, 1);
         uint32_t bg = call_import(c, "KERNEL32.dll", "CreateThread", {0, 0, svc2, 0, 0, 0});
 
+        // A game that wants fine sleeps asks for a 1 ms tick, as on Windows.
+        check(call_import(c, "WINMM.dll", "timeBeginPeriod", {1}) == 0,
+              "timeBeginPeriod(1) is granted");
         double t0 = wall_seconds();
         for (int i = 0; i < 100; ++i)
             call_import(c, "KERNEL32.dll", "Sleep", {1});
         double took = wall_seconds() - t0;
+        check(call_import(c, "WINMM.dll", "timeEndPeriod", {1}) == 0 &&
+                  call_import(c, "WINMM.dll", "timeEndPeriod", {1}) == 97,
+              "timeEndPeriod matches its begin, and a second one is TIMERR_NOCANDO");
+        // Without one, Sleep(1) lasts until the configured tick.
+        const double tick = sched_timer_period_ms();
+        if (tick >= 2.0) {
+            double s0 = wall_seconds();
+            for (int i = 0; i < 4; ++i)
+                call_import(c, "KERNEL32.dll", "Sleep", {1});
+            double slept = wall_seconds() - s0;
+            check(slept >= 3.0 * tick / 1000.0, "4 x Sleep(1) on a %.3f ms tick took %.0f ms", tick,
+                  slept * 1000.0);
+        }
         check(took < 0.300, "100 x Sleep(1) took %.0f ms, so deadlines are not rounded to a poll",
               took * 1000.0);
         check(took >= 0.050, "and it did sleep rather than returning at once (%.0f ms)",
@@ -3214,7 +3584,7 @@ static void test_scheduling(X86 *c) {
     }
 
     // --- short input handoffs must wake the main thread immediately --------
-    {
+    if (!cooperative_only("baton handoffs to an input worker")) {
         g_pointer_handoffs = 0;
         uint32_t fn =
             imports_alloc_trampoline("test", "pointer_handoffs", fake_pointer_handoff_thread, 1);
@@ -3756,6 +4126,11 @@ static void test_undeliverable_calls(X86 *c) {
 
 static void test_startup_apis(X86 *c) {
     section("startup API calling conventions and failures");
+    uint32_t lower = put_str("Anno1404"), upper = put_str("aNNO1404"), later = put_str("Anno1405");
+    check(call_import(c, "KERNEL32.dll", "lstrcmpiA", {lower, upper}) == 0 &&
+              int32_t(call_import(c, "KERNEL32.dll", "lstrcmpiA", {lower, later})) < 0 &&
+              int32_t(call_import(c, "KERNEL32.dll", "lstrcmpiA", {later, lower})) > 0,
+          "case-insensitive string comparison returns the correct ordering and cleans its stack");
     check(call_import(c, "KERNEL32.dll", "GetSystemDefaultLCID", {}) == 0x409,
           "system locale matches the virtual Windows locale");
     uint32_t out = scratch_block(32), size = scratch_block(4);
@@ -3954,8 +4329,27 @@ static void test_import_coverage(X86 *c) {
     uint32_t impl = 0, log_only = 0, unknown = 0;
     imports_coverage(&impl, &log_only, &unknown);
     check(impl + log_only == imports_count(), "%u implemented, %u logging-only", impl, log_only);
-    check(unknown == 0, "%u imports have an unknown argument count", unknown);
-    if (unknown) {
+    // The ABI test above registers malformed abi-test.dll names whose count
+    // must stay unknown; every other import needs a known one.
+    uint32_t fixture_unknown = 0;
+    if (FILE *coverage = tmpfile()) {
+        imports_dump_coverage(coverage);
+        rewind(coverage);
+        char line[1024];
+        bool names = false;
+        while (fgets(line, sizeof line, coverage)) {
+            if (strncmp(line, "imports with an unknown stdcall argument count", 45) == 0)
+                names = true;
+            else if (names && line[0] != ' ')
+                break;
+            else if (names && strstr(line, "abi-test.dll!"))
+                ++fixture_unknown;
+        }
+        fclose(coverage);
+    }
+    check(unknown == fixture_unknown, "%u imports have an unknown argument count",
+          unknown - fixture_unknown);
+    if (unknown > fixture_unknown) {
         // Reuse the runtime's classification rather than duplicating its shim
         // registry in this test. Limit the diagnostic to the first 40 names.
         FILE *coverage = tmpfile();
@@ -4282,13 +4676,15 @@ static void test_mod_seams(X86 *c) {
     // point, because t_self would have called it thread 0.
     check(!sched_is_guest_thread(), "a plain host thread is not a guest thread");
     static bool inside = false, baton_inside = false;
-    run_on_guest_thread(c, [] {
-        inside = sched_is_guest_thread();
-        baton_inside = sched_holds_baton();
-    });
-    check(inside, "a registered guest thread says so");
-    check(baton_inside, "and it holds the baton while it runs");
-    check(sched_guest_threads_stopped(), "and it has finished by the time we look");
+    if (!cooperative_only("running a body on a registered guest thread")) {
+        run_on_guest_thread(c, [] {
+            inside = sched_is_guest_thread();
+            baton_inside = sched_holds_baton();
+        });
+        check(inside, "a registered guest thread says so");
+        check(baton_inside, "and it holds the baton while it runs");
+        check(sched_guest_threads_stopped(), "and it has finished by the time we look");
+    }
 
     sched_registry_lock();
     sched_registry_unlock();
@@ -4464,6 +4860,8 @@ static void solo_worker(X86 *c) {
 
 static void test_run_thread_finished(X86 *c) {
     section("the run thread's ending");
+    if (cooperative_only("driving workers after the run thread ends"))
+        return;
     sched_set_guest_thread(true);
 
     // A thread that never ran guest code must not be able to retire the run
@@ -5578,11 +5976,10 @@ static void test_delphi_misc() {
               imports_argc(imports_resolve("msvcrt.dll", "memset")) == ARGC_CDECL,
           "C runtime imports leave argument cleanup to caller");
     call_import(&c, "SHELL32.dll", "SHGetSpecialFolderPathA", {0, s, 5, 0});
-    std::string documents = gm_str(s);
     for (uint32_t csidl : {5u, 26u, 28u, 35u})
         check(call_import(&c, "SHFOLDER.dll", "SHGetFolderPathW", {0, csidl, 0, 0, s + 512}) == 0 &&
-                  gm_wstr(s + 512) == documents,
-              "SHGetFolderPathW(%u) shares the guest documents path", csidl);
+                  gm_wstr(s + 512) == shell_folder_guest_path(csidl, false),
+              "SHGetFolderPathW(%u) uses its own guest folder", csidl);
     check(call_import(&c, "SHFOLDER.dll", "SHGetFolderPathW", {0, 0x26, 0, 0, s + 512}) ==
               0x80070057u,
           "SHGetFolderPathW rejects unsupported folders");
@@ -6669,6 +7066,568 @@ static void test_import_return_trace() {
     remove_tree(dir);
 }
 
+// Exercise the spin-count initializer through real import dispatch, including
+// its BOOL result, stdcall cleanup, guest layout and existing recursive lock.
+// Synthetic PE files verify raw mapping layout and lifetime without depending
+// on the configured game or running any original instructions.
+static void test_image_mappings(X86 *c) {
+    char directory[512];
+    snprintf(directory, sizeof directory, "%s/recomp-imagehlp-XXXXXX", os_temp_dir());
+    if (!check(os_mkdtemp(directory) == 0, "created an image mapping fixture directory"))
+        return;
+    win32_init(directory);
+    std::vector<uint8_t> bytes(0x400);
+    auto word = [&](size_t at, uint16_t v) {
+        bytes[at] = uint8_t(v);
+        bytes[at + 1] = uint8_t(v >> 8);
+    };
+    auto dword = [&](size_t at, uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            bytes[at + i] = uint8_t(v >> (8 * i));
+    };
+    word(0, 0x5a4d);
+    dword(0x3c, 0x80);
+    dword(0x80, 0x4550);
+    word(0x84, 0x14c);
+    word(0x86, 1);
+    word(0x94, 0xe0);
+    word(0x96, 0x122);
+    word(0x98, 0x10b);
+    dword(0xd0, 0x2000);
+    word(0xdc, 2);
+    memcpy(bytes.data() + 0x178, ".text", 5);
+    dword(0x180, 16);
+    dword(0x184, 0x1000);
+    dword(0x188, 0x200);
+    dword(0x18c, 0x200);
+    dword(0x19c, 0x60000020);
+    bytes[0x200] = 0xc3;
+    auto write = [&](const char *name) {
+        FILE *f = fopen((std::string(directory) + "/" + name).c_str(), "wb");
+        if (!check(f != nullptr, "opened fixture %s", name))
+            return false;
+        bool ok = fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        fclose(f);
+        return check(ok, "wrote fixture %s", name);
+    };
+    if (!write("mapped.dll")) {
+        remove_tree(directory);
+        return;
+    }
+    uint32_t record = call_import(c, "imagehlp.dll", "ImageLoad", {put_str("mapped.dll"), 0});
+    if (check(record && gm_valid(record, 48), "ImageLoad returns a guest LOADED_IMAGE")) {
+        uint32_t file = rd32(record + 4), view = rd32(record + 8), nt = rd32(record + 12);
+        check(gm_str(rd32(record)) == "mapped.dll" && rd16(view) == 0x5a4d && nt == view + 0x80 &&
+                  rd32(nt) == 0x4550,
+              "mapped filename, DOS signature and NT-header pointer describe the raw file");
+        check(rd32(record + 20) == 1 && rd32(record + 24) == view + 0x178 &&
+                  rd32(record + 28) == 0x122 && rd16(nt + 22) == 0x122 && rd8(record + 34) == 1 &&
+                  rd32(record + 44) == bytes.size(),
+              "section table, large-address-aware characteristics, read-only flag and file size "
+              "agree");
+        check(call_import(c, "imagehlp.dll", "ImageLoad", {put_str("MAPPED.DLL"), 0}) == record,
+              "repeated case-insensitive ImageLoad returns its existing mapping");
+        uint32_t buffer = scratch_block(8), count = scratch_block(4);
+        check(call_import(c, "KERNEL32.dll", "ReadFile", {file, buffer, 2, count, 0}) == 1 &&
+                  rd32(count) == 2 && rd16(buffer) == 0x5a4d,
+              "mapping exposes a live readable file handle without consuming its file position");
+        check(call_import(c, "imagehlp.dll", "ImageUnload", {record}) == 1,
+              "ImageUnload releases a valid mapping");
+        check(call_import(c, "KERNEL32.dll", "GetFileSize", {file, 0}) == 0xffffffffu,
+              "ImageUnload closes its file handle");
+        check(call_import(c, "imagehlp.dll", "ImageUnload", {record}) == 0,
+              "a second unload fails without freeing another allocation");
+    }
+    dword(0x3c, 0xfffffff0u);
+    write("bad-offset.dll");
+    check(call_import(c, "imagehlp.dll", "ImageLoad", {put_str("bad-offset.dll"), 0}) == 0 &&
+              get_last_error() == 193,
+          "an out-of-file NT header is rejected");
+    dword(0x3c, 0x80);
+    word(0x86, 0xffff);
+    write("bad-sections.dll");
+    check(call_import(c, "imagehlp.dll", "ImageLoad", {put_str("bad-sections.dll"), 0}) == 0 &&
+              get_last_error() == 193,
+          "an overflowing section table is rejected");
+    check(call_import(c, "imagehlp.dll", "ImageLoad", {put_str("missing.dll"), 0}) == 0,
+          "a missing image fails without returning a mapping");
+    remove_tree(directory);
+}
+
+static void test_current_directory_wide(X86 *c) {
+    uint32_t need = call_import(c, "KERNEL32.dll", "GetCurrentDirectoryW", {0, 0});
+    uint32_t storage = scratch_block((need + 4) * 2);
+    memset(g_mem + storage, 0xa5, (need + 4) * 2);
+    check(need == strlen(RECOMP_GUEST_ROOT) + 1, "wide directory sizing includes its terminator");
+    check(call_import(c, "KERNEL32.dll", "GetCurrentDirectoryW", {need - 1, storage + 2}) == need &&
+              rd32(storage + 2) == 0xa5a5a5a5u,
+          "short directory buffers are not modified");
+    check(call_import(c, "KERNEL32.dll", "GetCurrentDirectoryW", {need, storage + 2}) == need - 1 &&
+              gm_wstr(storage + 2) == RECOMP_GUEST_ROOT && rd16(storage) == 0xa5a5 &&
+              rd16(storage + 2 + need * 2) == 0xa5a5,
+          "wide current directory has the guest path, UTF-16 terminator and intact guards");
+}
+
+static uint32_t g_atomic_counter;
+static bool g_atomic_seen[128], g_atomic_bad;
+
+static void fake_atomic_worker(X86 *c) {
+    for (int i = 0; i < 64; ++i) {
+        uint32_t old =
+            call_import(c, "KERNEL32.dll", "InterlockedExchangeAdd", {g_atomic_counter, 1});
+        if (old >= 128 || g_atomic_seen[old])
+            g_atomic_bad = true;
+        else
+            g_atomic_seen[old] = true;
+        call_import(c, "KERNEL32.dll", "Sleep", {0});
+    }
+    set_eax(c, 0);
+}
+
+static void test_interlocked_startup(X86 *c) {
+    uint32_t raw = scratch_block(12), p = raw + 4;
+    wr32(raw, 0xdeadbeefu);
+    wr32(raw + 8, 0xcafebabeu);
+    for (uint32_t before : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+        for (uint32_t delta : {0u, 1u, 0xffffffffu, 0x80000000u}) {
+            wr32(p, before);
+            check(call_import(c, "KERNEL32.dll", "InterlockedExchangeAdd", {p, delta}) == before &&
+                      rd32(p) == before + delta,
+                  "exchange-add returns old bits and wraps %08x + %08x", before, delta);
+            wr32(p, before);
+            check(call_import(c, "KERNEL32.dll", "InterlockedCompareExchange",
+                              {p, delta, before}) == before &&
+                      rd32(p) == delta,
+                  "compare-exchange replaces matching %08x with %08x", before, delta);
+            wr32(p, before);
+            check(call_import(c, "KERNEL32.dll", "InterlockedCompareExchange",
+                              {p, delta, before ^ 1u}) == before &&
+                      rd32(p) == before,
+                  "compare-exchange preserves a mismatching destination");
+        }
+    }
+    check(rd32(raw) == 0xdeadbeefu && rd32(raw + 8) == 0xcafebabeu,
+          "interlocked operations preserve adjacent memory");
+    g_atomic_counter = p;
+    wr32(p, 0);
+    memset(g_atomic_seen, 0, sizeof g_atomic_seen);
+    g_atomic_bad = false;
+    uint32_t entry = imports_alloc_trampoline("test", "atomic_worker", fake_atomic_worker, 1);
+    uint32_t a = call_import(c, "KERNEL32.dll", "CreateThread", {0, 0, entry, 0, 0, 0});
+    uint32_t b = call_import(c, "KERNEL32.dll", "CreateThread", {0, 0, entry, 0, 0, 0});
+    uint32_t code = scratch_block(4);
+    poll_exit_code(c, a, code, 1024);
+    poll_exit_code(c, b, code, 1024);
+    check(rd32(p) == 128 && !g_atomic_bad,
+          "two yielding guest workers observe every old value exactly once");
+    call_import(c, "KERNEL32.dll", "CloseHandle", {a});
+    call_import(c, "KERNEL32.dll", "CloseHandle", {b});
+}
+
+static void test_spin_critical_sections(X86 *c) {
+    for (uint32_t spin : {0u, 4000u, 0xffffffffu}) {
+        uint32_t raw = scratch_block(32), cs = raw + 4;
+        memset(g_mem + raw, 0xa5, 32);
+        const bool initialized =
+            call_import(c, "KERNEL32.dll", "InitializeCriticalSectionAndSpinCount", {cs, spin}) ==
+            1;
+        check(initialized, "spin-count initialization succeeds for %u", spin);
+        if (!initialized)
+            continue;
+        check(rd32(raw) == 0xa5a5a5a5 && rd32(raw + 28) == 0xa5a5a5a5,
+              "initialization preserves both adjacent guards");
+        check(rd32(cs) == 0 && rd32(cs + 4) == 0xffffffffu && rd32(cs + 8) == 0 &&
+                  rd32(cs + 12) == 0 && rd32(cs + 16) == 0 && rd32(cs + 20) == 0,
+              "an unlocked section has the single-processor Win32 layout");
+        call_import(c, "KERNEL32.dll", "EnterCriticalSection", {cs});
+        call_import(c, "KERNEL32.dll", "EnterCriticalSection", {cs});
+        check(call_import(c, "KERNEL32.dll", "TryEnterCriticalSection", {cs}) == 1 &&
+                  rd32(cs + 8) == 3 && rd32(cs + 12) != 0,
+              "initialized section supports recursive ownership");
+        for (int i = 0; i < 3; ++i)
+            call_import(c, "KERNEL32.dll", "LeaveCriticalSection", {cs});
+        check(rd32(cs + 8) == 0 && rd32(cs + 12) == 0 && rd32(cs + 4) == 0xffffffffu,
+              "last leave releases the initialized section");
+        call_import(c, "KERNEL32.dll", "DeleteCriticalSection", {cs});
+    }
+}
+
+static void test_crypto(X86 *c) {
+    const uint32_t out = scratch_block(128), data = out + 32, digest = out + 64;
+    memcpy(g_mem + data, "abc", 3);
+    check(call_import(c, "ADVAPI32.dll", "CryptAcquireContextA", {out, 0, 0, 1, 0xf0000000}) == 1,
+          "ephemeral cryptography provider has a balanced five-argument ABI");
+    uint32_t provider = rd32(out);
+    check(provider >= GUEST_ARENA_MAX, "a cryptography handle can never be a guest pointer");
+    wr32(digest, 0);
+    wr32(digest + 4, 0);
+    check(call_import(c, "ADVAPI32.dll", "CryptGenRandom", {provider, 8, digest}) == 1 &&
+              (rd32(digest) | rd32(digest + 4)) != 0,
+          "CryptGenRandom fills the buffer");
+    check(call_import(c, "ADVAPI32.dll", "CryptGenRandom", {provider, 8, 0}) == 0,
+          "CryptGenRandom refuses a null buffer");
+    for (auto item :
+         {std::pair<uint32_t, const char *>(0x8003, "900150983cd24fb0d6963f7d28e17f72"),
+          {0x8004, "a9993e364706816aba3e25717850c26c9cd0d89d"},
+          {0x800c, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}) {
+        check(call_import(c, "ADVAPI32.dll", "CryptCreateHash",
+                          {provider, item.first, 0, 0, out + 4}) == 1,
+              "creates hash algorithm %x", item.first);
+        uint32_t hash = rd32(out + 4);
+        check(call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, data, 1, 0}) == 1 &&
+                  call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, data + 1, 2, 0}) == 1,
+              "hashing concatenates chunks");
+        wr32(out + 8, 4);
+        check(call_import(c, "ADVAPI32.dll", "CryptGetHashParam",
+                          {hash, 4, out + 12, out + 8, 0}) == 1,
+              "hash length query works before finalization");
+        uint32_t n = rd32(out + 12);
+        memset(g_mem + digest, 0xa5, 40);
+        wr32(out + 8, n - 1);
+        check(call_import(c, "ADVAPI32.dll", "CryptGetHashParam", {hash, 2, digest, out + 8, 0}) ==
+                      0 &&
+                  rd32(out + 8) == n && rd8(digest) == 0xa5,
+              "short digest buffers fail without writing");
+        check(call_import(c, "ADVAPI32.dll", "CryptGetHashParam", {hash, 2, digest, out + 8, 0}) ==
+                      1 &&
+                  rd8(digest + n) == 0xa5,
+              "digest output preserves guards");
+        std::string hex;
+        for (uint32_t i = 0; i < n; ++i) {
+            char byte[3];
+            snprintf(byte, sizeof byte, "%02x", rd8(digest + i));
+            hex += byte;
+        }
+        check(hex == item.second, "digest matches independent published abc vector");
+        check(call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, data, 1, 0}) == 0 &&
+                  call_import(c, "ADVAPI32.dll", "CryptDestroyHash", {hash}) == 1 &&
+                  call_import(c, "ADVAPI32.dll", "CryptDestroyHash", {hash}) == 0,
+              "finalized and destroyed hashes reject mutation and reuse");
+    }
+    check(call_import(c, "ADVAPI32.dll", "CryptReleaseContext", {provider, 0}) == 1 &&
+              call_import(c, "ADVAPI32.dll", "CryptReleaseContext", {provider, 0}) == 0,
+          "provider lifetime rejects stale handles");
+    check(call_import(c, "ADVAPI32.dll", "CryptAcquireContextA",
+                      {GUEST_SIZE - 2, 0, 0, 1, 0xf0000000}) == 0,
+          "provider output is bounds checked");
+}
+
+static void test_rectangle_helpers(X86 *c) {
+    uint32_t area = scratch_block(64), a = area + 4, b = area + 24;
+    auto set = [&](uint32_t p, int32_t l, int32_t t, int32_t r, int32_t bottom) {
+        wr32(p, uint32_t(l));
+        wr32(p + 4, uint32_t(t));
+        wr32(p + 8, uint32_t(r));
+        wr32(p + 12, uint32_t(bottom));
+    };
+    auto box = [&](uint32_t p, int32_t l, int32_t t, int32_t r, int32_t bottom) {
+        return rd32(p) == uint32_t(l) && rd32(p + 4) == uint32_t(t) && rd32(p + 8) == uint32_t(r) &&
+               rd32(p + 12) == uint32_t(bottom);
+    };
+    memset(g_mem + area, 0xa5, 64);
+    set(a, 0, 0, 10, 10);
+    check(call_import(c, "USER32.dll", "OffsetRect", {a, uint32_t(-2), 3}) == 1 &&
+              box(a, -2, 3, 8, 13),
+          "rectangle offsets preserve signed coordinates and three-argument ABI");
+    check(call_import(c, "USER32.dll", "InflateRect", {a, 2, 3}) == 1 && box(a, -4, 0, 10, 16) &&
+              rd32(area) == 0xa5a5a5a5 && rd32(area + 20) == 0xa5a5a5a5,
+          "rectangle inflation touches exactly its four LONG coordinates");
+    check(call_import(c, "USER32.dll", "CopyRect", {b, a}) == 1 &&
+              call_import(c, "USER32.dll", "EqualRect", {a, b}) == 1,
+          "rectangle copy and equality preserve all four fields");
+    check(call_import(c, "USER32.dll", "PtInRect", {a, uint32_t(-4), 0}) == 1 &&
+              call_import(c, "USER32.dll", "PtInRect", {a, 10, 0}) == 0 &&
+              call_import(c, "USER32.dll", "PtInRect", {a, 0, 16}) == 0 &&
+              imports_argc(imports_resolve("USER32.dll", "PtInRect")) == 3,
+          "POINT-by-value has two guest stack words and excludes right/bottom edges");
+    set(a, 0, 0, 10, 10);
+    set(b, 8, 8, 20, 20);
+    check(call_import(c, "USER32.dll", "IntersectRect", {a, a, b}) == 1 && box(a, 8, 8, 10, 10),
+          "rectangle intersection supports destination aliasing a source");
+    set(a, 0, 0, 10, 10);
+    check(call_import(c, "USER32.dll", "UnionRect", {a, a, b}) == 1 && box(a, 0, 0, 20, 20),
+          "rectangle union returns the enclosing bounds");
+    set(a, 0, 0, 10, 10);
+    set(b, -1, -1, 5, 11);
+    check(call_import(c, "USER32.dll", "SubtractRect", {a, a, b}) == 1 && box(a, 5, 0, 10, 10),
+          "rectangle subtraction removes an edge-spanning strip");
+    set(a, 0, 0, 10, 10);
+    set(b, 2, 2, 8, 8);
+    check(call_import(c, "USER32.dll", "SubtractRect", {a, a, b}) == 1 && box(a, 0, 0, 10, 10),
+          "interior subtraction retains the bounding rectangle of the difference");
+    check(call_import(c, "USER32.dll", "SubtractRect", {a, a, a}) == 0 && box(a, 0, 0, 0, 0) &&
+              call_import(c, "USER32.dll", "IsRectEmpty", {a}) == 1,
+          "subtracting full coverage produces an empty zero rectangle");
+    set(a, 10, 10, 0, 0);
+    check(call_import(c, "USER32.dll", "IsRectEmpty", {a}) == 1 &&
+              call_import(c, "USER32.dll", "SetRectEmpty", {a}) == 1 && box(a, 0, 0, 0, 0),
+          "inverted bounds are empty and explicit clearing zeros all fields");
+    check(call_import(c, "USER32.dll", "OffsetRect", {GUEST_SIZE - 8, 1, 1}) == 0 &&
+              call_import(c, "USER32.dll", "CopyRect", {a, 0}) == 0,
+          "rectangle helpers reject invalid guest spans");
+}
+
+static void test_startup_probes(X86 *c) {
+    uint32_t mutex_name = put_str("recomp-native-startup-mutex");
+    check(call_import(c, "KERNEL32.dll", "OpenMutexA", {0x1f0001, 0, mutex_name}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 2,
+          "opening an absent ANSI mutex reports missing object with a balanced ABI");
+    uint32_t original_mutex = call_import(c, "KERNEL32.dll", "CreateMutexA", {0, 0, mutex_name});
+    uint32_t opened_mutex = call_import(c, "KERNEL32.dll", "OpenMutexA", {0x1f0001, 0, mutex_name});
+    check(original_mutex && opened_mutex,
+          "ANSI mutex open retains an additional reference to the real named object");
+    call_import(c, "KERNEL32.dll", "CloseHandle", {original_mutex});
+    check(call_import(c, "KERNEL32.dll", "WaitForSingleObject", {opened_mutex, 0}) == 0 &&
+              call_import(c, "KERNEL32.dll", "ReleaseMutex", {opened_mutex}) == 1,
+          "opened mutex remains usable after the original handle closes");
+    call_import(c, "KERNEL32.dll", "CloseHandle", {opened_mutex});
+    check(call_import(c, "KERNEL32.dll", "OpenMutexA", {0, 0, mutex_name}) == 0,
+          "the last mutex handle releases its namespace entry");
+
+    for (const char *name :
+         {"EnumProcesses", "EnumProcessModules", "GetModuleBaseNameA", "GetProcessMemoryInfo"}) {
+        uint32_t argc =
+            !strcmp(name, "EnumProcesses") || !strcmp(name, "GetProcessMemoryInfo") ? 3u : 4u;
+        check(imports_argc(imports_resolve("PSAPI.dll", name)) == argc &&
+                  call_import(c, "PSAPI.dll", name, std::vector<uint32_t>(argc, 0)) == 0 &&
+                  call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120,
+              "unavailable %s uses its documented failure and stdcall ABI", name);
+    }
+
+    for (const char *dll : {"WS2_32.dll", "WSOCK32.dll"}) {
+        check(imports_argc(imports_resolve(dll, "ord10")) == 3 &&
+                  imports_argc(imports_resolve(dll, "ord11")) == 1 &&
+                  imports_argc(imports_resolve(dll, "ord12")) == 1,
+              "Winsock ordinals match the installed ABI: ioctl=10, addr=11, ntoa=12");
+        uint32_t address = put_str("127.0.0.1");
+        check(call_import(c, dll, "ord11", {address}) == 0x0100007f &&
+                  gm_str(call_import(c, dll, "ord12", {0x0100007f})) == "127.0.0.1",
+              "ordinal parse/format use the actual documented pointer and value contracts");
+    }
+    const uint32_t net = scratch_block(192);
+    memset(g_mem + net, 0xa5, 192);
+    check(call_import(c, "WS2_32.dll", "ord57", {net + 4, 64}) == 0 &&
+              gm_str(net + 4) == RECOMP_GAME_ID && rd32(net) == 0xa5a5a5a5,
+          "Winsock hostname ordinal returns the guest namespace name with balanced ABI");
+    uint32_t hostent = call_import(c, "WS2_32.dll", "ord52", {net + 4});
+    check(hostent && gm_str(rd32(hostent)) == RECOMP_GAME_ID && rd16(hostent + 8) == 2 &&
+              rd16(hostent + 10) == 4 && rd32(rd32(rd32(hostent + 12))) == 0x0100007f &&
+              rd32(rd32(hostent + 12) + 4) == 0 && rd32(rd32(hostent + 4)) == 0,
+          "the guest's own hostname resolves to a correctly laid out x86 loopback HOSTENT");
+    gm_put_str(net + 4, "unknown.invalid", 64);
+    check(call_import(c, "WS2_32.dll", "ord52", {net + 4}) == 0 &&
+              call_import(c, "WS2_32.dll", "ord111", {}) == 11001,
+          "unavailable DNS returns no host record and a real Winsock error");
+    check(call_import(c, "WS2_32.dll", "ord10", {0, 0, 0}) == 0xffffffffu &&
+              call_import(c, "WS2_32.dll", "WSAGetLastError", {}) == 10038,
+          "socket ioctl rejects unavailable sockets with SOCKET_ERROR");
+    check(gm_str(call_import(c, "WS2_32.dll", "ord12", {0x0100007f})) == "127.0.0.1",
+          "network-order address formatting uses the existing owned buffer");
+    for (auto item : {std::pair<const char *, uint32_t>("127.0.0.1", 0x0100007f),
+                      {"127.1", 0x0100007f},
+                      {"0x7f000001", 0x0100007f},
+                      {"256.0.0.1", 0xffffffffu},
+                      {"1.2.3.4.5", 0xffffffffu}}) {
+        gm_put_str(net + 4, item.first, 64);
+        check(call_import(c, "WS2_32.dll", "inet_addr", {net + 4}) == item.second,
+              "IPv4 parsing follows Windows numeric component rules for %s", item.first);
+    }
+    check(call_import(c, "WS2_32.dll", "htonl", {0x12345678}) == 0x78563412 &&
+              call_import(c, "WS2_32.dll", "ntohs", {0x1234}) == 0x3412,
+          "network byte-order helpers swap exactly their declared widths");
+    memset(g_mem + net + 80, 0, 16);
+    wr16(net + 80, 2);
+    wr8(net + 82, 0x1f);
+    wr8(net + 83, 0x90);
+    wr32(net + 84, 0x0100007f);
+    check(call_import(c, "WS2_32.dll", "getnameinfo",
+                      {net + 80, 16, net + 100, 32, net + 140, 16, 10}) == 0 &&
+              gm_str(net + 100) == "127.0.0.1" && gm_str(net + 140) == "8080",
+          "numeric socket names preserve IPv4 and big-endian ports");
+    memset(g_mem + net + 100, 0xa5, 32);
+    check(call_import(c, "WS2_32.dll", "getnameinfo", {net + 80, 16, net + 100, 4, 0, 0, 2}) ==
+                  10014 &&
+              rd32(net + 100) == 0xa5a5a5a5,
+          "short socket-name buffers fail before writing");
+    check(call_import(c, "WS2_32.dll", "getnameinfo", {net + 80, 16, net + 100, 32, 0, 0, 4}) ==
+                  0 &&
+              gm_str(net + 100) == "localhost",
+          "loopback reverse lookup uses the actual local namespace record");
+    wr32(net + 84, 0x086433c6); // 198.51.100.8, documentation-only external address
+    check(call_import(c, "WS2_32.dll", "getnameinfo", {net + 80, 16, net + 100, 32, 0, 0, 4}) ==
+              11001,
+          "required external DNS names fail rather than inventing a host");
+    wr32(net + 160, 0xa5a5a5a5);
+    check(call_import(c, "iphlpapi.dll", "GetAdaptersInfo", {0, net + 160}) == 232 &&
+              rd32(net + 160) == 0 &&
+              call_import(c, "iphlpapi.dll", "GetAdaptersInfo", {0, 0}) == 87,
+          "unmapped guest adapters report ERROR_NO_DATA with bounded size output");
+
+    check(call_import(c, "NETAPI32.dll", "Netbios", {GUEST_SIZE - 32}) == 0x39 &&
+              call_import(c, "NETAPI32.dll", "Netbios", {0}) == 0x39,
+          "invalid NetBIOS control blocks fail before any guest memory write");
+
+    uint32_t ncb = scratch_block(96);
+    memset(g_mem + ncb, 0xa5, 96);
+    wr8(ncb + 4, 0x37);
+    wr32(ncb + 8, ncb + 76);
+    wr16(ncb + 12, 2);
+    check(call_import(c, "NETAPI32.dll", "Netbios", {ncb + 4}) == 0 && rd8(ncb + 76) == 0 &&
+              rd8(ncb + 5) == 0 && rd8(ncb + 53) == 0 && rd16(ncb + 12) == 1 &&
+              rd32(ncb) == 0xa5a5a5a5 && rd8(ncb + 77) == 0xa5,
+          "NetBIOS enumeration accurately reports no adapters with bounded output");
+    wr8(ncb + 4, 0x30);
+    check(call_import(c, "NETAPI32.dll", "Netbios", {ncb + 4}) == 3 && rd8(ncb + 5) == 3 &&
+              rd8(ncb + 53) == 3,
+          "unsupported NetBIOS commands fail synchronously in both status fields");
+    uint32_t folder = scratch_block(272);
+    for (const char *dll : {"SHFOLDER.dll", "SHELL32.dll"}) {
+        memset(g_mem + folder, 0xa5, 272);
+        check(call_import(c, dll, "SHGetFolderPathA", {0, 26, 0, 0, folder + 4}) == 0 &&
+                  gm_str(folder + 4) == shell_folder_guest_path(26, false) &&
+                  rd32(folder) == 0xa5a5a5a5 && rd32(folder + 264) == 0xa5a5a5a5,
+              "ANSI folder alias returns the actual settings path with a balanced ABI");
+    }
+
+    uint32_t uuid = scratch_block(48), uuid_out = uuid + 24;
+    memset(g_mem + uuid, 0xa5, 48);
+    check(call_import(c, "RPCRT4.dll", "UuidCreate", {uuid + 4}) == 0 && rd32(uuid) == 0xa5a5a5a5 &&
+              rd32(uuid + 20) == 0xa5a5a5a5 && (rd8(uuid + 11) & 0xf0) == 0x40 &&
+              (rd8(uuid + 12) & 0xc0) == 0x80,
+          "UUID creation writes a bounded random version-4 Windows-layout UUID");
+    wr32(uuid + 4, 0x00112233);
+    wr16(uuid + 8, 0x4455);
+    wr16(uuid + 10, 0x6677);
+    for (uint32_t i = 0; i < 8; ++i)
+        wr8(uuid + 12 + i, uint8_t(0x88 + i * 0x11));
+    check(call_import(c, "RPCRT4.dll", "UuidToStringA", {uuid + 4, uuid_out}) == 0 &&
+              gm_str(rd32(uuid_out)) == "00112233-4455-6677-8899-aabbccddeeff",
+          "UUID formatting follows mixed-endian Windows fields");
+    uint32_t owned = rd32(uuid_out);
+    check(heap_owns(owned) && call_import(c, "RPCRT4.dll", "RpcStringFreeA", {uuid_out}) == 0 &&
+              rd32(uuid_out) == 0 && !heap_owns(owned),
+          "RPC strings have guest-owned lifetimes");
+    check(call_import(c, "RPCRT4.dll", "UuidToStringW", {0, uuid_out}) == 0 &&
+              gm_wstr(rd32(uuid_out)) == "00000000-0000-0000-0000-000000000000" &&
+              call_import(c, "RPCRT4.dll", "RpcStringFreeW", {uuid_out}) == 0,
+          "null UUID formats as the nil UUID in UTF16");
+    check(call_import(c, "RPCRT4.dll", "UuidCreate", {GUEST_SIZE - 8}) == 87 &&
+              call_import(c, "RPCRT4.dll", "UuidToStringA", {uuid + 4, GUEST_SIZE - 2}) == 87,
+          "UUID APIs reject guest output overruns");
+
+    const uint32_t path = scratch_block(128);
+    gm_put_str(path, "C:\\game dir\\shader.fx", 128);
+    check(call_import(c, "SHLWAPI.dll", "PathFindFileNameA", {path}) == path + 12 &&
+              gm_str(path + 12) == "shader.fx",
+          "filename lookup returns the original guest substring");
+    gm_put_wstr(path, "C:\\game dir\\shader.fx", 64);
+    check(call_import(c, "SHLWAPI.dll", "PathFindFileNameW", {path}) == path + 24 &&
+              gm_wstr(path + 24) == "shader.fx",
+          "wide filename lookup counts UTF16 units");
+    gm_put_str(path, "shader.fx", 128);
+    check(call_import(c, "SHLWAPI.dll", "PathFindFileNameA", {path}) == path &&
+              call_import(c, "SHLWAPI.dll", "PathFindFileNameA", {0}) == 0,
+          "bare and null filename pointers retain their values");
+
+    check(imports_argc(imports_resolve("KERNEL32.dll", "SetThreadExecutionState")) == 1 &&
+              call_import(c, "KERNEL32.dll", "SetThreadExecutionState", {0x80000003}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120,
+          "unavailable host power assertion returns failure with one-argument ABI");
+    check(imports_argc(imports_resolve("KERNEL32.dll", "SetThreadPriorityBoost")) == 2 &&
+              call_import(c, "KERNEL32.dll", "SetThreadPriorityBoost", {0xfffffffe, 1}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120,
+          "unavailable scheduling boost control fails with balanced ABI");
+    for (const char *dll : {"WS2_32.dll", "WSOCK32.dll"})
+        check(imports_argc(imports_resolve(dll, "ord23")) == 3 &&
+                  call_import(c, dll, "ord23", {2, 2, 17}) == 0xffffffffu &&
+                  call_import(c, "WS2_32.dll", "WSAGetLastError", {}) == 10050 &&
+                  call_import(c, dll, "socket", {2, 1, 6}) == 0xffffffffu,
+              "socket aliases report INVALID_SOCKET and network unavailable");
+
+    const uint32_t fdset = scratch_block(16);
+    wr32(fdset, 2);
+    wr32(fdset + 4, 42);
+    wr32(fdset + 8, 99);
+    check(call_import(c, "WS2_32.dll", "ord151", {99, fdset}) == 1 &&
+              call_import(c, "WS2_32.dll", "__WSAFDIsSet", {98, fdset}) == 0,
+          "Winsock fd-set membership scans guest socket values");
+    wr32(fdset, 0xffffffffu);
+    check(call_import(c, "WS2_32.dll", "ord151", {99, fdset}) == 0 &&
+              call_import(c, "WS2_32.dll", "WSAGetLastError", {}) == 10014,
+          "Winsock fd-set rejects overflowing guest counts");
+    check(call_import(c, "WS2_32.dll", "ord3", {0xffffffffu}) == 0xffffffffu &&
+              call_import(c, "WS2_32.dll", "WSAGetLastError", {}) == 10038,
+          "closing an unavailable socket returns WSAENOTSOCK");
+
+    check(call_import(c, "USER32.dll", "AttachThreadInput", {1, 2, 1}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120 &&
+              imports_argc(imports_resolve("USER32.dll", "AttachThreadInput")) == 3,
+          "unavailable input-queue attachment fails with a balanced ABI");
+    for (const char *name : {"LoadAcceleratorsA", "LoadAcceleratorsW"})
+        check(call_import(c, "USER32.dll", name, {0, 1}) == 0 &&
+                  call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120 &&
+                  imports_argc(imports_resolve("USER32.dll", name)) == 2,
+              "unavailable accelerator loading fails with a balanced ABI");
+
+    for (const char *name : {"TranslateAcceleratorA", "TranslateAcceleratorW"})
+        check(call_import(c, "USER32.dll", name, {0, 0, 0}) == 0 &&
+                  imports_argc(imports_resolve("USER32.dll", name)) == 3,
+              "absent accelerator table consumes no message with balanced ABI");
+
+    const uint32_t raw = scratch_block(544), out = raw + 8;
+    memset(g_mem + raw, 0xa5, 544);
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {0, 0}) == 11 &&
+              call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {out, 4}) == 11 &&
+              rd32(out) == 0xa5a5a5a5,
+          "Windows directory sizing includes NUL and preserves short buffers");
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {out, 11}) == 10 &&
+              gm_str(out) == "C:\\Windows" && rd8(out + 10) == 0 && rd8(out + 11) == 0xa5,
+          "Windows directory writes exactly its terminated guest path");
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {GUEST_SIZE - 4, 11}) == 0,
+          "Windows directory rejects a destination outside guest memory");
+    check(imports_argc(imports_resolve("KERNEL32.dll", "DisableThreadLibraryCalls")) == 1 &&
+              call_import(c, "KERNEL32.dll", "DisableThreadLibraryCalls", {0}) == 0 &&
+              call_import(c, "KERNEL32.dll", "GetLastError", {}) == 120,
+          "unavailable thread-notification control reports failure with a balanced stack");
+    for (const char *dll : {"WSOCK32.dll", "WS2_32.dll"}) {
+        for (const char *name : {"WSAStartup", "ord115"}) {
+            memset(g_mem + raw, 0xa5, 544);
+            check(imports_argc(imports_resolve(dll, name)) == 2 &&
+                      call_import(c, dll, name, {0x0202, out}) == 0,
+                  "%s!%s uses the two-argument startup ABI", dll, name);
+            check(rd16(out) == 0x0202 && rd16(out + 2) == 0x0202 && rd32(raw + 4) == 0xa5a5a5a5 &&
+                      rd32(out + 400) == 0xa5a5a5a5,
+                  "32-bit WSADATA has negotiated versions and intact guards");
+        }
+        check(call_import(c, dll, "WSAStartup", {0x0101, out}) == 0 && rd16(out) == 0x0101,
+              "Winsock 1.1 negotiation is retained");
+        check(call_import(c, dll, "WSAStartup", {0, out}) == 10092 &&
+                  call_import(c, dll, "WSAStartup", {0x0202, 0}) == 10014 &&
+                  call_import(c, dll, "WSAStartup", {0x0202, GUEST_SIZE - 16}) == 10014,
+              "unsupported versions and invalid WSADATA buffers fail");
+        check(call_import(c, dll, "ord116", {}) == 0 &&
+                  imports_argc(imports_resolve(dll, "ord116")) == 0,
+              "Winsock cleanup ordinal uses its zero-argument ABI");
+    }
+    for (const char *dll : {"SHFOLDER.dll", "SHELL32.dll"}) {
+        check(imports_argc(imports_resolve(dll, "SHGetFolderPathW")) == 5,
+              "%s exports the five-argument folder ABI", dll);
+        for (uint32_t csidl : {5u, 26u, 28u, 35u}) {
+            memset(g_mem + raw, 0xa5, 544);
+            check(call_import(c, dll, "SHGetFolderPathW", {0, csidl, 0, 0, out}) == 0 &&
+                      gm_wstr(out) == shell_folder_guest_path(csidl, false) &&
+                      rd32(raw + 4) == 0xa5a5a5a5 && rd32(out + 520) == 0xa5a5a5a5,
+                  "wide CSIDL %u has the correct per-folder path and guards", csidl);
+        }
+        check(call_import(c, dll, "SHGetFolderPathW", {0, 0x7fff, 0, 0, out}) == 0x80070057u &&
+                  rd16(out) == 0 &&
+                  call_import(c, dll, "SHGetFolderPathW", {0, 26, 0, 0, 0}) == 0x80070057u,
+              "invalid wide folder queries fail with an empty valid output");
+    }
+    check(shell_folder_guest_path(5, false) != shell_folder_guest_path(26, false),
+          "Documents and application settings remain distinct locations");
+}
+
 int main(int argc, char **argv) {
     const bool child = argc > 1 && strcmp(argv[1], "--child-setjmp-abort") == 0;
     if (child) {
@@ -6676,8 +7635,70 @@ int main(int argc, char **argv) {
         freopen(os_null_device(), "w", stderr);
     }
     os_setenv("RECOMP_REGISTRY", "build/recomp/registry-test.json");
+    // The scheduler checks assert cooperative handoffs, whichever threading
+    // mode the game this runtime is built for chose. RECOMP_THREADING set by
+    // the caller still wins.
+    if (!getenv("RECOMP_THREADING"))
+        os_setenv("RECOMP_THREADING", "cooperative");
+    // The Sleep timing checks expect a whole millisecond on the main thread.
+    if (!getenv("RECOMP_MAIN_SLEEP1_US"))
+        os_setenv("RECOMP_MAIN_SLEEP1_US", "0");
     if (!recomp_env("LOG"))
         os_setenv("RECOMP_LOG", "1");
+    if (argc == 2 && strcmp(argv[1], "--allocator-only") == 0) {
+        mem_init();
+        test_allocator_index();
+        printf("Allocator: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--window-only") == 0) {
+        mem_init();
+        imports_init();
+        win32_init(".");
+        X86 *c = loader_context();
+        loader_init_context(c);
+        scratch = 0x0ee00000;
+        test_windows(c);
+        printf("Window contracts: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--startup-probes-only") == 0) {
+        mem_init();
+        imports_init();
+        win32_init(".");
+        X86 *c = loader_context();
+        loader_init_context(c);
+        scratch = 0x0ee00000;
+        test_startup_probes(c);
+        test_rectangle_helpers(c);
+        test_crypto(c);
+        printf("Startup probes: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--image-mapping-only") == 0) {
+        mem_init();
+        imports_init();
+        X86 *c = loader_context();
+        loader_init_context(c);
+        scratch = 0x0ee00000;
+        test_image_mappings(c);
+        test_current_directory_wide(c);
+        printf("Image mappings and wide directory: %d checks, %d failures\n", g_checks, g_failures);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--critical-sections-only") == 0) {
+        mem_init();
+        imports_init();
+        win32_init(".");
+        X86 *c = loader_context();
+        loader_init_context(c);
+        scratch = 0x0ee00000;
+        test_spin_critical_sections(c);
+        test_interlocked_startup(c);
+        printf("Critical sections and interlocked operations: %d checks, %d failures\n", g_checks,
+               g_failures);
+        return g_failures ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--pulse-only") == 0) {
         mem_init();
         imports_init();
@@ -6784,6 +7805,7 @@ int main(int argc, char **argv) {
     test_misc_shims(c);
     test_windows_version(c);
     test_boot_shims(c);
+    test_late_imports(c);
     test_gdi_and_com(c);
     test_cxx_throw_description(c);
     test_native_draw_waits(c);
@@ -6793,6 +7815,7 @@ int main(int argc, char **argv) {
     test_guest_thunks(c);
     test_callbacks(c);
     test_scheduling(c);
+    test_parallel_stretch(c);
     test_exit_process_stops_workers(c);
     test_mod_seams(c);
     test_input_wakes_a_parked_thread(c);

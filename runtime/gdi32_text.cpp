@@ -7,11 +7,14 @@
 #include "../platform/os.h"
 #include "gdi32_font8x16.h"
 #include "gdi32_truetype.h"
+#include "kernel32_internal.h"
 #include "memory.h"
 #include "win32.h"
 #include <algorithm>
 #include <cstring>
 #include <climits>
+#include <cmath>
+#include <cstdio>
 using namespace gdi;
 namespace {
 uint32_t font_word(const Object &font, int offset) {
@@ -102,11 +105,18 @@ struct Pen {
                  argb(dc->bk_color));
         const TrueTypeGlyph &g = truetype_glyph(face, scale, ch);
         const int64_t baseline = y + metrics.ascent;
-        for (int32_t j = 0; j < g.h; ++j)
+        // Only the character cell's rows. Windows hints a descender to end
+        // inside tmDescent; unhinted coverage spills a row past it, and a
+        // program that packs glyphs tmHeight apart (Anno 1404's font atlas)
+        // then shows that row above the glyph below.
+        for (int32_t j = 0; j < g.h; ++j) {
+            const int64_t row = baseline + g.y + j;
+            if (row < y || row >= y + metrics.height)
+                continue;
             for (int32_t i = 0; i < g.w; ++i)
                 if (uint8_t cover = g.coverage[size_t(j) * size_t(g.w) + size_t(i)])
-                    write_pixel(hdc, x + g.x + i, baseline + g.y + j, (uint32_t(cover) << 24) | fg,
-                                true);
+                    write_pixel(hdc, x + g.x + i, row, (uint32_t(cover) << 24) | fg, true);
+        }
         if (underline)
             for (int64_t yy = baseline + 1;
                  yy <= baseline + std::max<int64_t>(1, metrics.height / 16); ++yy)
@@ -133,6 +143,15 @@ Pen pen_of(uint32_t hdc) {
         return pen;
     pen.face = truetype_find(family);
     if (!pen.face) {
+        pen.face = truetype_host_face(family, int32_t(font_word(it->second, 16)),
+                                      it->second.logfont[20] != 0);
+        if (pen.face)
+            log_once(("gdi-host-font:" + family).c_str(),
+                     "gdi: \"%s\" is a Windows font the program did not register; drawing it "
+                     "with the host's copy",
+                     family.c_str());
+    }
+    if (!pen.face) {
         // A face every Windows has and the program never supplied: what it
         // gets with no font of its own set, from the VCL's default font.
         const int32_t weight = int32_t(font_word(it->second, 16));
@@ -143,11 +162,188 @@ Pen pen_of(uint32_t hdc) {
                      "with the bundled Open Sans",
                      family.c_str());
     }
-    if (!pen.face)
+    if (!pen.face) {
+        log_once(("gdi-font-cells:" + family).c_str(),
+                 "gdi: no TrueType face for \"%s\"; drawing it with the 8x16 cells",
+                 family.c_str());
         return pen;
+    }
     pen.scale = truetype_scale(pen.face, int32_t(font_word(it->second, 0)));
     pen.metrics = truetype_metrics(pen.face, pen.scale);
     return pen;
+}
+// Width arrays come from the same selected face and scale used to paint text.
+uint32_t ansi_codepoint(uint32_t ch) {
+    static const uint16_t high[] = {0x20ac, 0x81,   0x201a, 0x192,  0x201e, 0x2026, 0x2020, 0x2021,
+                                    0x2c6,  0x2030, 0x160,  0x2039, 0x152,  0x8d,   0x17d,  0x8f,
+                                    0x90,   0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+                                    0x2dc,  0x2122, 0x161,  0x203a, 0x153,  0x9d,   0x17e,  0x178};
+    return ch >= 128 && ch < 160 ? high[ch - 128] : ch;
+}
+void widths(X86 *c, bool abc, bool wide) {
+    uint32_t dc = arg(c, 0), first = arg(c, 1), last = arg(c, 2), out = arg(c, 3),
+             stride = abc ? 12 : 4;
+    if (!dc_of(dc) || first > last || last > 0xffff || (!wide && last > 255) || !out ||
+        !gm_valid(out, (last - first + 1) * stride)) {
+        set_eax(c, 0);
+        return;
+    }
+    Pen pen = pen_of(dc);
+    if (abc && !pen.face) {
+        set_eax(c, 0);
+        return;
+    }
+    for (uint32_t ch = first; ch <= last; ++ch) {
+        uint32_t codepoint = wide ? ch : ansi_codepoint(ch);
+        int64_t advance = pen.advance(codepoint);
+        uint32_t p = out + (ch - first) * stride;
+        if (abc) {
+            const auto &g = truetype_glyph(pen.face, pen.scale, codepoint);
+            wr32(p, uint32_t(g.x));
+            wr32(p + 4, uint32_t(g.w));
+            wr32(p + 8, uint32_t(advance - g.x - g.w));
+        } else
+            wr32(p, uint32_t(advance));
+    }
+    set_eax(c, 1);
+}
+void abc_widths_w(X86 *c) {
+    widths(c, true, true);
+}
+void char_widths_a(X86 *c) {
+    widths(c, false, false);
+}
+void char_widths_w(X86 *c) {
+    widths(c, false, true);
+}
+// GetGlyphOutlineW(hdc, ch, format, GLYPHMETRICS*, size, buffer, MAT2*) for
+// the selected TrueType face: GGO_METRICS and GGO_NATIVE. A program that
+// builds its own text from the contours (Anno 1404 tessellates them) gets
+// the font's unhinted outline in device pixels, y up from the glyph origin,
+// through the MAT2. The bitmap formats stay unavailable.
+void glyph_outline(X86 *c) {
+    const uint32_t GDI_ERROR = 0xffffffffu, GGO_METRICS = 0, GGO_NATIVE = 2, GGO_GLYPH_INDEX = 0x80,
+                   GGO_UNHINTED = 0x100;
+    uint32_t format = arg(c, 2), metrics_out = arg(c, 3), size = arg(c, 4), out = arg(c, 5),
+             mat = arg(c, 6);
+    const uint32_t kind = format & ~(GGO_GLYPH_INDEX | GGO_UNHINTED);
+    Pen pen = pen_of(arg(c, 0));
+    if (!pen.face || (kind != GGO_METRICS && kind != GGO_NATIVE) || !metrics_out ||
+        !gm_valid(metrics_out, 20) || !mat || !gm_valid(mat, 16)) {
+        if (kind != GGO_METRICS && kind != GGO_NATIVE)
+            log_once("gdi-glyph-format", "gdi: GetGlyphOutline format %u is unavailable", kind);
+        set_last_error(87);
+        set_eax(c, GDI_ERROR);
+        return;
+    }
+    // MAT2 holds 16.16 FIXED values: eM11, eM12, eM21, eM22.
+    double m[4];
+    for (int i = 0; i < 4; ++i)
+        m[i] = int32_t(rd32(mat + 4 * i)) / 65536.0;
+    const double s = pen.scale;
+    auto device = [&](double x, double y, double &dx, double &dy) {
+        dx = (m[0] * x + m[2] * y) * s;
+        dy = (m[1] * x + m[3] * y) * s;
+    };
+    const TrueTypeOutline o =
+        truetype_outline(pen.face, arg(c, 1), (format & GGO_GLYPH_INDEX) != 0);
+
+    // GLYPHMETRICS: the black box and its upper-left corner, y up, and the
+    // advance, all through the matrix. An empty glyph (a space) is 1x1.
+    double bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    bool first = true;
+    for (int corner = 0; corner < 4 && o.x1 > o.x0; ++corner) {
+        double x, y;
+        device(corner & 1 ? o.x1 : o.x0, corner & 2 ? o.y1 : o.y0, x, y);
+        bx0 = first ? x : std::min(bx0, x);
+        bx1 = first ? x : std::max(bx1, x);
+        by0 = first ? y : std::min(by0, y);
+        by1 = first ? y : std::max(by1, y);
+        first = false;
+    }
+    // Whole pixels around the box; the slack keeps an edge that scaling
+    // puts a rounding error past a pixel boundary from growing it by one.
+    const double slack = 1e-4;
+    const int32_t left = int32_t(std::floor(bx0 + slack)), top = int32_t(std::ceil(by1 - slack));
+    const uint32_t width = first ? 1 : uint32_t(std::max(1.0, std::ceil(bx1 - slack) - left));
+    const uint32_t height = first ? 1 : uint32_t(std::max(1.0, top - std::floor(by0 + slack)));
+    double ax, ay;
+    device(o.advance, 0, ax, ay);
+    wr32(metrics_out, width);
+    wr32(metrics_out + 4, height);
+    wr32(metrics_out + 8, uint32_t(left));
+    wr32(metrics_out + 12, uint32_t(top));
+    wr16(metrics_out + 16, uint16_t(int16_t(std::lround(ax))));
+    wr16(metrics_out + 18, uint16_t(int16_t(std::lround(ay))));
+    if (kind == GGO_METRICS) {
+        set_eax(c, 0);
+        return;
+    }
+
+    // TTPOLYGONHEADER {cb, TT_POLYGON_TYPE, start} per contour, then
+    // TTPOLYCURVE {type, count, points} records: runs of lines, and each
+    // curve as its control point(s) and end point. Points are 16.16 FIXED.
+    std::vector<uint32_t> words;
+    auto fixed = [](double v) { return uint32_t(int32_t(std::lround(v * 65536.0))); };
+    auto point = [&](int32_t x, int32_t y) {
+        double dx, dy;
+        device(x, y, dx, dy);
+        words.push_back(fixed(dx));
+        words.push_back(fixed(dy));
+    };
+    size_t header = 0, curve = 0;
+    uint32_t curve_kind = 0;
+    auto close_contour = [&]() {
+        curve_kind = 0;
+        words[header] = uint32_t((words.size() - header) * 4); // the header's cb
+    };
+    bool open = false;
+    for (const auto &v : o.vertices) {
+        if (v.kind == TrueTypeOutline::Move) {
+            if (open)
+                close_contour();
+            header = words.size();
+            words.push_back(0);
+            words.push_back(24); // TT_POLYGON_TYPE
+            point(v.x, v.y);
+            open = true;
+            continue;
+        }
+        if (!open)
+            continue;
+        const uint32_t type = v.kind == TrueTypeOutline::Line        ? 1  // TT_PRIM_LINE
+                              : v.kind == TrueTypeOutline::Quadratic ? 2  // TT_PRIM_QSPLINE
+                                                                     : 3; // TT_PRIM_CSPLINE
+        if (type != 1 || curve_kind != 1) {
+            curve = words.size();
+            words.push_back(type); // wType, cpfx in the high word
+            curve_kind = type;
+        }
+        if (type == 2)
+            point(v.cx, v.cy);
+        else if (type == 3) {
+            point(v.cx, v.cy);
+            point(v.cx1, v.cy1);
+        }
+        point(v.x, v.y);
+        const uint32_t count = uint32_t((words.size() - curve - 1) / 2);
+        words[curve] = type | (count << 16);
+    }
+    if (open)
+        close_contour();
+    const uint32_t bytes = uint32_t(words.size() * 4);
+    if (!size || !out) {
+        set_eax(c, bytes);
+        return;
+    }
+    if (size < bytes || !gm_valid(out, bytes)) {
+        set_last_error(122);
+        set_eax(c, GDI_ERROR);
+        return;
+    }
+    for (size_t i = 0; i < words.size(); ++i)
+        wr32(out + uint32_t(i * 4), words[i]);
+    set_eax(c, bytes);
 }
 void get_metrics(X86 *c) {
     auto *dc = dc_of(arg(c, 0));
@@ -277,6 +473,40 @@ void unsupported(X86 *c) {
 }
 } // namespace
 namespace gdi {
+// TEXTMETRICA is 56 bytes: the same eleven DWORDs, then four one-byte
+// characters and the five BYTE fields. A program that sizes a glyph atlas from
+// it (Anno 1404) must get the face's own height, not the bitmap cells'.
+bool text_metrics_a(uint32_t hdc, uint32_t out) {
+    const Pen pen = pen_of(hdc);
+    auto *dc = dc_of(hdc);
+    if (!pen.face || !dc)
+        return false;
+    auto font = objects().find(dc->font);
+    uint32_t weight = font == objects().end() ? 400 : font_word(font->second, 16);
+    if (!weight)
+        weight = 400;
+    memset(g_mem + out, 0, 56);
+    wr32(out, uint32_t(pen.metrics.height));
+    wr32(out + 4, uint32_t(pen.metrics.ascent));
+    wr32(out + 8, uint32_t(pen.metrics.descent));
+    wr32(out + 12, uint32_t(pen.metrics.internal));
+    wr32(out + 20, uint32_t(pen.metrics.average));
+    wr32(out + 24, uint32_t(pen.metrics.maximum));
+    wr32(out + 28, weight);
+    wr32(out + 36, 96);
+    wr32(out + 40, 96);
+    wr8(out + 44, 0x20); // tmFirstChar
+    wr8(out + 45, 0xff); // tmLastChar
+    wr8(out + 46, '?');  // tmDefaultChar
+    wr8(out + 47, ' ');  // tmBreakChar
+    if (font != objects().end()) {
+        wr8(out + 48, font->second.logfont[20]); // tmItalic
+        wr8(out + 49, font->second.logfont[21]); // tmUnderlined
+        wr8(out + 50, font->second.logfont[22]); // tmStruckOut
+    }
+    wr8(out + 51, 0x06); // TMPF_VECTOR | TMPF_TRUETYPE, variable pitch
+    return true;
+}
 // DrawText's basic VCL layout uses the same fixed font as ExtTextOutW.
 // Measurement must use that font too; CALCRECT never mutates canvas pixels.
 uint32_t draw_text(uint32_t hdc, uint32_t text, uint32_t count, uint32_t rp, uint32_t flags) {
@@ -417,6 +647,45 @@ uint32_t draw_text(uint32_t hdc, uint32_t text, uint32_t count, uint32_t rp, uin
     dc->clipped = old_clipped;
     return uint32_t(y - rect.t);
 }
+// Fonts from game files use the same owned TrueType storage as memory fonts.
+static void file_font(X86 *c, bool wide) {
+    if (arg(c, 2) || (arg(c, 1) & ~0x30u)) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    const std::string guest = wide ? gm_wstr(arg(c, 0)) : gm_str(arg(c, 0));
+    // Resolved as CreateFileA resolves it: a relative path from the current
+    // directory, with overlays, drive mapping and case folding.
+    std::string path = win32_host_path_op(full_path_named(guest), WIN32_FILE_READ);
+    FILE *f = path.empty() ? nullptr : fopen(path.c_str(), "rb");
+    if (!f) {
+        // A face the program names but cannot find draws with a substitute
+        // or the 8x16 cells; say which file it was.
+        log_once(("gdi-font-file:" + guest).c_str(),
+                 "gdi: AddFontResourceEx(\"%s\"): no file at %s", guest.c_str(),
+                 path.empty() ? "(unmapped)" : path.c_str());
+        set_eax(c, 0);
+        return;
+    }
+    bool sized = fseek(f, 0, SEEK_END) == 0;
+    long size = sized ? ftell(f) : -1;
+    if (size < 12 || size > (64 << 20) || fseek(f, 0, SEEK_SET)) {
+        fclose(f);
+        set_eax(c, 0);
+        return;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    bool read = fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    fclose(f);
+    set_eax(c, read ? truetype_add_memory(bytes.data(), bytes.size()) : 0);
+}
+static void file_font_a(X86 *c) {
+    file_font(c, false);
+}
+static void file_font_w(X86 *c) {
+    file_font(c, true);
+}
 void register_text() {
 #define G(n, a, f)                                                                                 \
     {                                                                                              \
@@ -427,7 +696,15 @@ void register_text() {
                                        G("GetTextExtentPoint32W", 4, extent),
                                        G("GetTextExtentPointW", 4, extent),
                                        G("GetTextMetricsW", 2, get_metrics),
+                                       G("GetCharABCWidthsW", 4, abc_widths_w),
+                                       G("GetCharWidth32A", 4, char_widths_a),
+                                       G("GetCharWidth32W", 4, char_widths_w),
+                                       G("GetGlyphOutlineW", 7, glyph_outline),
                                        G("AddFontMemResourceEx", 4, memory_font),
+                                       G("AddFontResourceExA", 3, file_font_a),
+                                       G("AddFontResourceExW", 3, file_font_w),
+                                       G("RemoveFontResourceExA", 3, unsupported),
+                                       G("RemoveFontResourceExW", 3, unsupported),
                                        G("EnumFontsW", 4, enumerate),
                                        G("EnumFontFamiliesExW", 5, enumerate),
                                        G("CreateEnhMetaFileW", 4, unsupported),

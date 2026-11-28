@@ -21,7 +21,7 @@ def test_a_withdrawn_block_leaves_a_trap_where_it_was_dispatched_to():
     trip the entry-point gate.  Every spelling of a literal transfer to the
     block becomes `recomp_unknown_call(c, addr); return;`."""
     body = [
-        "void fn_0061e4c0(X86 *c) {",
+        "void fn_0061e4c0(X86 *restrict c) {",
         "{   /* 0061e9ea CALL 0x0064cf1f */",
         "    c->r[4] -= 4; wr32(c->r[4], 0x0061e9efu);",
         "    CALL_FN(0064cf1f);",
@@ -550,6 +550,19 @@ def test_a_pushed_destructor_thunk_is_an_entry_candidate():
     assert img.plausible_immediate_target(dtor)          # an aligned start after padding
 
 
+def test_a_callback_right_after_a_ret_is_an_entry_candidate():
+    """Hand-written allocator callbacks sit back to back, unaligned and with no
+    padding, and start with a load, so only the RET before them says where."""
+    first, second, third = 0x00401100, 0x00401104, 0x0040110c
+    img = synthetic_image({first: bytes([0x33, 0xc0, 0xc3, 0xcc]),
+                           second: bytes([0xa1, 0x94, 0xc3, 0x2a, 0x01, 0x8b, 0x08, 0xc3]),
+                           third: bytes([0xa1, 0x94, 0xc3, 0x2a, 0x01, 0xc2, 0x04, 0x00, 0xa1, 0x94])})
+    assert not img.follows_return(second)                # int3 padding is not a RET
+    assert img.follows_return(third)
+    assert img.follows_return(third + 8)                 # after RET 4
+    assert not img.follows_return(third + 2)
+
+
 @pytest.mark.parametrize("alignment,admitted", [(16, False), (4, True)])
 def test_unaligned_frame_callback_uses_configured_alignment(monkeypatch, alignment, admitted):
     callback = 0x00401108
@@ -737,7 +750,7 @@ def test_popped_return_avoids_dispatch_when_continuation_is_also_an_entry(tmp_pa
     img.code_pointers = lambda *a, **kw: (set(), set())
     text = translate_entry_fixture(tmp_path, monkeypatch, img,
                                    blocks | {continuation: caller[5:]})
-    done_text = text.split("void fn_%08x(X86 *c) {" % done, 1)[1].split("\n}", 1)[0]
+    done_text = text.split("void fn_%08x(X86 *restrict c) {" % done, 1)[1].split("\n}", 1)[0]
     assert "c->eip = c->r[2]; recomp_return(c); return;" in done_text
     assert "recomp_jump" not in done_text
     table = (tmp_path / "gen/table.c").read_text()
@@ -761,9 +774,14 @@ def test_ret_classifies_after_pop_without_an_interior_switch_for_plain_returns()
     assert "switch" not in text
     # Shared classification also serves the default of pushed-continuation
     # switches. A continuation that is also an entry must return, not run twice.
+    # recomp_return's inline cache hit falls back to recomp_return_slow.
     header = (Path(ROOT) / "runtime/x86.h").read_text()
-    helper = header.split("static inline void recomp_return(X86 *c)", 1)[1].split("\n}\n", 1)[0]
-    assert helper.index("recomp_is_call_return") < helper.index("recomp_index_of")
+    assert "recomp_return_slow(c);" in header.split("void recomp_return(X86 *c)", 1)[1].split("\n}\n", 1)[0]
+    cpu = (Path(ROOT) / "runtime/cpu.cpp").read_text()
+    helper = cpu.split("void recomp_return_slow(X86 *c)", 1)[1].split("\n}\n", 1)[0]
+    assert helper.index("recomp_is_any_call_return") < helper.index("recomp_index_of")
+    cached = header.split("static inline int recomp_is_any_call_return(uint32_t eip)", 1)[1]
+    assert "recomp_is_call_return(eip)" in cached.split("\n}\n", 1)[0]
     assert "recomp_call(c, c->eip);" in helper
 
 
@@ -818,7 +836,7 @@ def test_nested_except_join_keeps_outer_finally_in_establishing_body(tmp_path, m
     assert T.main() == 0
     text = '\n'.join(p.read_text() for p in out.glob('chunk_*.c'))
     for stub in (outer_stub, inner_stub):
-        assert "void fn_%08x(X86 *c) {\n    CALL_FN(%08x); return;" % (stub, dispatcher) in text
+        assert "void fn_%08x(X86 *restrict c) {\n    uint8_t *const gm_ = g_mem;\n    CALL_FN(%08x); return;" % (stub, dispatcher) in text
     # Normal execution must retain the frame until the epilogue restores ESP/EBP.
     assert 'void fn_%08x(X86 *c) { body_%08x(c, %s); }' % (cleanup, entry, T.hexlit(cleanup)) in text
     body = text.split('static void body_%08x(' % entry, 1)[1].split('void fn_%08x(' % entry, 1)[0]
@@ -1093,10 +1111,10 @@ def test_equal_rank_candidates_bound_speculative_sweeps(tmp_path, monkeypatch, t
     img.relocated_pointers = lambda: {guess: slot, method: slot + 4}
     text = translate_entry_fixture(tmp_path, monkeypatch, img,
                                    {a: blocks[a] for a in (entry, next_fn)})
-    assert "void fn_%08x(X86 *c) {\n" % method in text
+    assert "void fn_%08x(X86 *restrict c) {\n" % method in text
     assert ("void fn_%08x(" % guess in text) == terminated
     if terminated:
-        body = text.split("void fn_%08x(X86 *c) {" % guess)[1].split("\n}", 1)[0]
+        body = text.split("void fn_%08x(X86 *restrict c) {" % guess)[1].split("\n}", 1)[0]
         assert "XOR EAX,EAX" not in body
         assert "CALL_FN(%08x)" % method in body
 
@@ -1178,7 +1196,7 @@ def test_protected_call_target_truncates_earlier_scan_guess(
         assert "void fn_%08x(" % guess in text
         assert ("IN AL,DX" in text) == crossing
         return  # a direct edge from another guess earns no stronger rank
-    assert "void fn_%08x(X86 *c) {\n" % method in text
+    assert "void fn_%08x(X86 *restrict c) {\n" % method in text
     assert "void fn_%08x(" % guess not in text  # NOP fallthrough is not a terminator.
     assert "IN AL,DX" not in text
 
@@ -1234,7 +1252,7 @@ def test_relocated_method_outranks_bare_guess_but_not_listing(
         else:
             assert "void fn_%08x(X86 *c) { body_%08x" % (method, guess) in text
     else:
-        assert "void fn_%08x(X86 *c) {\n" % method in text
+        assert "void fn_%08x(X86 *restrict c) {\n" % method in text
         assert "IN AL,DX" not in text
         assert "void fn_%08x(" % guess not in text  # Neither NOP prefix terminates.
 
@@ -1672,3 +1690,72 @@ def test_a_wide_literal_behind_a_halt_is_not_code(tmp_path, monkeypatch):
     import re
     placed = set(re.findall(r"^(L_[0-9a-f]{8}): ;", text, re.M))
     assert set(re.findall(r"goto (L_[0-9a-f]{8});", text)) <= placed
+
+
+def test_module_keeps_recursive_switch_owners_and_alternate_seed():
+    from types import SimpleNamespace
+    bodies = {0x1000: [], 0x2000: [], 0x3000: [], 0x4000: []}
+    extra = {0x1010: SimpleNamespace(addr=0x1000),
+             0x2020: SimpleNamespace(addr=0x2000),
+             0x3030: SimpleNamespace(addr=0x3000)}
+    tables = {(0x1000, 0x1008): [0x1010, 0x2020],
+              (0x2000, 0x2008): [0x3030],
+              (0x3000, 0x3008): [0x2020]}
+    assert T.module_function_closure({0x1010}, bodies, extra, tables) == {0x1000, 0x2000, 0x3000}
+    assert T.module_function_closure({0x4000}, bodies, extra, tables) == {0x4000}
+
+
+def test_module_does_not_invent_unknown_switch_entries_or_carry_dead_owners():
+    from types import SimpleNamespace
+    bodies = {0x1000: [], 0x2000: []}
+    extra = {0x3030: SimpleNamespace(addr=0x3000)}
+    tables = {(0x1000, 0x1008): [0x3030, 0x9999]}
+    assert T.module_function_closure({0x1000}, bodies, extra, tables) == {0x1000}
+    assert T.module_function_closure({0x9999}, bodies, extra, tables) == set()
+
+
+def test_explicit_function_can_recover_inline_debug_break_and_continue():
+    from types import SimpleNamespace
+    # XOR EAX,EAX; INT3; ADD EAX,1; RET. The explicit function's bounds
+    # contain a real continuation, while speculative padding rules stay strict.
+    start = 0x401000
+    image = synthetic_image({start: bytes.fromhex("31c0cc83c001c3")})
+    assert image.recover(start, set(), bounds=(start,start+7)) == []
+    insns = image.recover(start,set(),bounds=(start,start+7),allow_inline_traps=True)
+    assert [ins.mnem for ins in insns] == ["XOR","INT3","ADD","RET"]
+    assert insns[1].inline_trap
+    fn = T.Function(start,"explicit",7,insns)
+    fn.measure(image)
+    translator = T.Translator(image,{start},SimpleNamespace(eager_flags=False))
+    translator.prepare(fn)
+    assert translator.successors(fn,1) == [2]
+    output = "\n".join(translator.translate(fn))
+    assert "recomp_int(c, 3u)" in output and "ADD" in output and "RET" in output
+
+
+def test_untrusted_breakpoint_padding_remains_a_recovery_stop():
+    start = 0x401000
+    image = synthetic_image({start: bytes.fromhex("b801000000ccccb802000000c3")})
+    insns = image.recover(start,set())
+    assert [ins.mnem for ins in insns] == ["MOV"]
+    assert not insns[0].inline_trap
+
+
+def test_locked_instructions_keep_their_prefix_and_run_under_the_guest_lock():
+    """A recovered LOCK XADD keeps its operands and runs inside the host lock,
+    as does XCHG with memory; a plain ADD does not."""
+    entry = 0x00401000
+    code = b"\xf0\x0f\xc1\x08" + b"\x87\x0a" + b"\x01\x08" + b"\xc3"  # lock xadd; xchg; add; ret
+    img = synthetic_image({entry: code})
+    img.md.detail = True
+    insns = [img.to_insn(ci) for ci in img.md.disasm(code, entry)]
+    assert insns[0].mnem == "XADD" and insns[0].rep == "LOCK" and len(insns[0].ops) == 2
+    fn = T.Function(entry, "locked", len(code), insns)
+    fn.measure(img)
+    from test_translate_insns import Opts
+    tr = T.Translator(img, {entry}, Opts())
+    tr.prepare(fn)
+    blocks = "\n".join(tr.translate(fn)).split("/* 0040")
+    locked = [b[:8] for b in blocks if "recomp_lock_acquire();" in b]
+    assert locked == ["1000 XAD", "1004 XCH"], locked
+    assert all("recomp_lock_release();" in b for b in blocks if "recomp_lock_acquire();" in b)

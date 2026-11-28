@@ -1,0 +1,105 @@
+# GOG 2.01 v3 base-game profile. Addresses and hash come from pe-inventory.json.
+[game]
+id = "anno1404-gog"
+name = "Anno 1404 Gold Edition"
+app_name = "Anno1404Recomp"
+bundle_id = "local.anno1404.recomp"
+executable = "Anno4.exe"
+sha256 = "b506ab6eff25b4bf47238428da08bb2ee8f24909963029f69248bef65d10e4f0"
+image_base = 0x00400000
+entry_point = 0x00dff438
+heap_base = 0x01400000
+# As much as the runtime allows: Windows gives this Large Address Aware game
+# 4 GB, and the heap runs on above granny2.dll at 0x50000000.
+guest_size = 0xf0000000
+# Exact sleeps. Windows' 15.625 ms tick was tried: the main thread also
+# waits with Sleep(1), and the frame rate fell from about 7 to about 3.
+timer_resolution_ms = 0
+# FUN_009683b0 animates a batch of up to 50 skinned objects (Granny sampling
+# and CPU skinning) on a worker thread. It shares data with other threads only
+# through imports and LOCK-prefixed instructions, so it runs beside the baton
+# holder as it would on a second core. RECOMP_PARALLEL_ENTRIES="" turns it off.
+parallel_entries = [0x009683b0]
+# Anno starts one job worker per reported processor. In a dense city the main
+# thread blocks on its skinning jobs: over a fixed zoomed-out view four gave
+# 49 fps, six 52.5 and ten 51.8. RECOMP_PROCESSORS overrides it.
+processors = 6
+# Every guest thread runs guest code on its own core; the baton is a lock
+# taken only around imports. Normal play went from about 15 to about 50 fps,
+# and a 20-minute soak ran clean. RECOMP_THREADING=cooperative turns it off.
+threading = "parallel"
+# The main loop ends each frame with Sleep(1), which cost about 1.25 ms of a
+# 13 ms frame; with threads in parallel it shares no core. 100 us took it
+# from about 72 to 93 fps in the Quickstart harbour.
+main_sleep1_us = 100
+# Granny takes its SSE skinning path when CPUID reports SSE: thread-safe and
+# not on the emulated x87. Without it the animation workers had to take turns
+# in Granny, and a busy city waited on them. The game keeps seeing no SSE.
+sse_modules = ["granny2.dll"]
+# Direct3D calls that need no answer run on a device thread. Over a fixed
+# zoomed-out view it went from 53 to 64 fps, and 22 quicksave and quickload
+# cycles ran clean. RECOMP_D3D9_DEFERRED=0 turns it off.
+d3d9_deferred = true
+# Direct3D 9 offers only the current mode without this list.
+display_modes = [[1024, 768], [1152, 864], [1280, 720], [1280, 800], [1280, 960],
+                 [1366, 768], [1440, 900], [1600, 900], [1680, 1050], [1920, 1080],
+                 [1920, 1200], [2560, 1440], [2560, 1600], [3840, 2160]]
+guest_root = 'C:\GOG Games\Anno 1404 Gold Edition'
+developer_exe = "original/Anno4.exe"
+windows_version = "6.1"
+
+[translate]
+function_alignment = 16
+# Flags follow the control-flow graph, and a CALL defines them and a RET
+# ends them: MSVC code never reads flags across a call or a return, and most
+# flag writes are then dead.
+flag_liveness = "cfg-ret"
+listings = "analysis/decompiled/Anno4.exe"
+globals = "globals.toml"
+# No game-specific animation or timing hooks have been identified yet.
+animation_counter = 0
+volatile_reads = []
+# Includes actual targets recorded by the bounded native startup runs.
+entry_points = [0x00dff438, 0x004e8f63, 0x0043b816, 0x0043d310,
+                0x00e1a05d, 0x00e1bc08, 0x00e2de96, 0x00e102ff, 0x00a2e800,
+                0x00e01172,
+                # A CRT scanner (_input_l family) two sscanf wrappers push as an
+                # argument; unaligned after a RET, so no listing or scan finds it.
+                0x00e09f38]
+
+[controls]
+default_layout = "hidden"
+pad = "off"
+
+[setup]
+ghidra_version = "12.2"
+analysis = "full"
+required_dirs = ["maindata", "bin"]
+
+[bundle]
+exclude = ["__redist", "__support", "unins000.exe", "unins000.dat"]
+
+[launcher]
+title = "Anno 1404 Gold Edition"
+store = "https://www.gog.com/game/anno_1404_gold_edition"
+install_names = ["Anno 1404 Gold Edition"]
+gog_ids = ["1440426004"]
+
+# The game's own default, DirectXVersion 0, stops a new install with "Failed
+# to initialize DirectX!". The kit runs it on Direct3D 9.
+[profile.seed]
+"AppData/Ubisoft/Anno1404/Config/Engine.ini" = "<InitFile><DirectXVersion>9</DirectXVersion></InitFile>\n"
+"Documents/" = ""
+"Temp/" = ""
+
+[mods]
+builtin = "none"
+
+[modules.aux.granny2]
+name = "granny2.dll"
+path = "original/bin/granny2.dll"
+sha256 = "a1f1fefb47240f29d71d7ebfa3d756681ac1fa111ddbcf1fb9db96398f89a799"
+base = 0x50000000
+size = 0x0009a000
+listings = "analysis/decompiled/granny2.dll"
+function_alignment = 16

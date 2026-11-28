@@ -7,6 +7,8 @@ uint32_t d9_api_view(ComObj *object, ComIface version9_interface);
 const ComMethod *d9_api_method(ComIface version9_interface, const char *name);
 ComObj *d9_api_surface(ComObj *device, uint32_t width, uint32_t height, uint32_t format,
                        uint32_t sample_type, uint32_t usage, uint32_t pool);
+// Synchronize a CPU surface read with its GPU mirror, or publish CPU writes.
+void d9_api_surface_sync(ComObj *surface, bool written);
 void d9_api_stream(ComObj *device, uint32_t stream, ComObj *buffer, uint32_t offset,
                    uint32_t stride);
 void d9_api_indices(ComObj *device, ComObj *buffer);

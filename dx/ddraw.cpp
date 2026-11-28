@@ -1192,13 +1192,16 @@ bool frame_has_content(const Frame &f) {
 // could not tell the pointer from a HUD sprite, which is small and keyed and
 // drawn onto the same chain, so an ordinary sprite could take the cursor's
 // place at any frame.
+#if defined(RECOMP_HOOK_CURSOR_SURFACE_PTRS_COUNT) && defined(RECOMP_HOOK_CURSOR_SURFACE_PTRS)
 const uint32_t kCursorSurfacePtr[RECOMP_HOOK_CURSOR_SURFACE_PTRS_COUNT] =
     RECOMP_HOOK_CURSOR_SURFACE_PTRS;
+#endif
 
 // Resolved from the guest's globals, and checked: the value has to name a
 // live 32x32 surface, so a build whose data lies elsewhere learns nothing
 // rather than learning something wrong.
 HostSurfaceId cursor_surface_now() {
+#if defined(RECOMP_HOOK_CURSOR_SURFACE_PTRS_COUNT) && defined(RECOMP_HOOK_CURSOR_SURFACE_PTRS)
     for (uint32_t at : kCursorSurfacePtr) {
         if (!gm_valid(at, 4))
             continue;
@@ -1222,6 +1225,7 @@ HostSurfaceId cursor_surface_now() {
             continue;
         return o->id;
     }
+#endif
     return HOST_SURFACE_NONE;
 }
 
@@ -1901,6 +1905,7 @@ void reset_ddraw_for_test(void) {
     palettes().clear();
     lock_shadows().clear();
     g_dirty_count = 0; // their locks went with them
+    recomp_store_hooks_refresh();
     // Not the baselines: like the retained-pointer flag they sit beside, they
     // belong to the surfaces, which outlive a recorder reset.
     g_frame_id = 1;
@@ -2327,6 +2332,7 @@ bool dirty_open(const ComObj *s) {
     d.len = s->pixels_bytes;
     d.lo = 0xffffffffu;
     d.hi = 0;
+    recomp_store_hooks_refresh();
     return true;
 }
 // Closes one range a lock opened and says what was written in it. False when
@@ -2337,6 +2343,7 @@ bool dirty_close(uint32_t base, uint32_t len, uint32_t *lo, uint32_t *hi) {
             *lo = g_dirty[i].lo;
             *hi = g_dirty[i].hi;
             g_dirty[i] = g_dirty[--g_dirty_count];
+            recomp_store_hooks_refresh();
             return true;
         }
     return false;
@@ -4908,6 +4915,7 @@ void ddraw_reset() {
     // Every surface went with the arena, and their ids start over.
     baselines().clear();
     g_dirty_count = 0;
+    recomp_store_hooks_refresh();
     // The scratch block and every surface lived in the arena mem_init just
     // discarded, so the cached addresses must not be reused.
     g_scratch = 0;

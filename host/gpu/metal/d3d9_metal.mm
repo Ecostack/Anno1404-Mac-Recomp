@@ -363,6 +363,12 @@ class Renderer final : public D9Backend {
             device_->destroy(t.imported);
         t = Tex{};
         t.desc = d;
+        // FOURCC 'NULL': a colour target with no memory, which Direct3D 9
+        // drivers offer so a pass can render depth alone (shadow maps). Its
+        // writes go nowhere and nothing can read it back. Given storage, it
+        // held Anno 1404's shadow pass seen from the sun, which then showed.
+        if (d.format == 0x4c4c554eu)
+            return;
         t.info = format_info(d.format, bc_);
         if (t.info.conv == Conv::Unsupported) {
             fprintf(stderr, "d3d9 metal: texture format %08x is drawn as BGRA8\n", d.format);
@@ -619,6 +625,132 @@ class Renderer final : public D9Backend {
     // ---- drawing --------------------------------------------------------
     void draw(const HostD9Draw &d) override {
         ++stat_calls_;
+        // Diagnostics for a wrong-looking surface: RECOMP_D3D9_LABELS=1 names
+        // each effect/technique/pass the first time it draws, and
+        // RECOMP_D3D9_SKIP_LABEL=text leaves out the draws whose label holds it.
+        static const bool log_labels = recomp_env("D3D9_LABELS") != nullptr;
+        static const char *skip_label = recomp_env("D3D9_SKIP_LABEL");
+        if (log_labels) {
+            // Once per label and input layout: the declaration's elements as
+            // stream:offset:type:usage+index, each bound stream, the indices.
+            std::string decl, streams;
+            for (uint32_t i = 0; i + 8 <= d.decl_size; i += 8) {
+                const uint8_t *e = d.decl + i;
+                if ((e[0] | e[1] << 8) == 0xff)
+                    break;
+                char one[48];
+                snprintf(one, sizeof one, " %u:%u:%u:%u%u", e[0], e[2] | e[3] << 8, e[4], e[6],
+                         e[7]);
+                decl += one;
+            }
+            for (int i = 0; i < 8; ++i)
+                if (d.stream[i].buffer || d.stream[i].stride) {
+                    char one[64];
+                    snprintf(one, sizeof one, " s%d/%u%s", i, d.stream[i].stride,
+                             d.stream[i].instance_rate ? "i" : "");
+                    streams += one;
+                }
+            // The bound pixel textures: stage=id:format:width x height.
+            std::string texs;
+            for (uint32_t st = 0; st < 8; ++st)
+                if (d.sampler_texture[st]) {
+                    Tex *t = tex_ptr(d.sampler_texture[st]);
+                    char one[80];
+                    snprintf(one, sizeof one, " t%u=%u:%x:%ux%u", st, d.sampler_texture[st],
+                             t ? t->desc.format : 0, t ? t->desc.width : 0, t ? t->desc.height : 0);
+                    texs += one;
+                }
+            streams += ";" + texs;
+            // Where it draws: colour target 0 and the depth target.
+            for (const HostD9Surface *sf : {&d.target.color[0], &d.target.depth}) {
+                Tex *t = sf->id ? tex_ptr(sf->id) : nullptr;
+                char one[80];
+                snprintf(one, sizeof one, " %s=%u:%x:%ux%u", sf == &d.target.depth ? "z" : "rt",
+                         sf->id, t ? t->desc.format : 0, t ? t->desc.width : 0,
+                         t ? t->desc.height : 0);
+                streams += one;
+            }
+            const std::string label = d.label ? d.label : "no label";
+            if (labels_seen_.insert(label).second |
+                layouts_seen_.insert(label + decl + streams).second)
+                fprintf(stderr,
+                        "d3d9 metal: draw %s (vs %016llx ps %016llx) decl%s;%s; prim %u x%u "
+                        "start %u base %d index %u/%u inst %u\n",
+                        label.c_str(), (unsigned long long)d.vs_key, (unsigned long long)d.ps_key,
+                        decl.c_str(), streams.c_str(), d.primitive, d.primitive_count, d.start,
+                        d.base_vertex, d.index_buffer, d.index_size, d.instance_count);
+        }
+        if (skip_label && *skip_label && d.label && strstr(d.label, skip_label))
+            return;
+        // RECOMP_D3D9_TRACE_LABEL=text: for the first eight draws whose label
+        // holds it, the viewport, vertex constants and first vertices.
+        static const char *trace_label = recomp_env("D3D9_TRACE_LABEL");
+        static int traced = 0;
+        if (trace_label && *trace_label && d.label && strstr(d.label, trace_label) && traced < 8) {
+            ++traced;
+            fprintf(stderr, "trace %s: vp %d,%d %dx%d prim %u x%u start %u vconst %u\n", d.label,
+                    d.viewport[0], d.viewport[1], d.viewport[2], d.viewport[3], d.primitive,
+                    d.primitive_count, d.start, d.vconst_count);
+            for (uint32_t i = 0; i < d.vconst_count; ++i)
+                fprintf(stderr, "trace c%u: %g %g %g %g\n", i, d.vconst[i * 4], d.vconst[i * 4 + 1],
+                        d.vconst[i * 4 + 2], d.vconst[i * 4 + 3]);
+            auto vb = buffers_.find(d.stream[0].buffer);
+            if (vb != buffers_.end() && vb->second.buffer && d.stream[0].stride) {
+                const uint8_t *data =
+                    (const uint8_t *)vb->second.shadow.data() + d.stream[0].offset;
+                size_t avail = vb->second.shadow.size() > d.stream[0].offset
+                                   ? vb->second.shadow.size() - d.stream[0].offset
+                                   : 0;
+                for (unsigned i = 0; i < 8 && (i + 1) * d.stream[0].stride <= avail; ++i) {
+                    float f[4] = {};
+                    memcpy(f, data + i * d.stream[0].stride,
+                           std::min<uint32_t>(16, d.stream[0].stride));
+                    fprintf(stderr, "trace v%u: %g %g %g %g\n", i, f[0], f[1], f[2], f[3]);
+                }
+            } else {
+                fprintf(stderr, "trace: stream 0 buffer %u inline %u bytes\n", d.stream[0].buffer,
+                        d.inline_bytes);
+            }
+        }
+        // RECOMP_D3D9_SKIP_CYCLE=N: from present RECOMP_D3D9_SKIP_FROM on
+        // (a multiple of N), every N presents leave out the draws of the next
+        // label seen so far, in name order, and say which, so frames captured
+        // every N presents compare pass by pass.
+        static const unsigned cycle = [] {
+            const char *v = recomp_env("D3D9_SKIP_CYCLE");
+            return v ? (unsigned)strtoul(v, nullptr, 10) : 0u;
+        }();
+        // RECOMP_D3D9_SKIP_AFTER_S: or start that many seconds after the
+        // first draw instead, at the next multiple of N presents.
+        static const uint64_t cycle_from_env = [] {
+            const char *v = recomp_env("D3D9_SKIP_FROM");
+            return v ? strtoull(v, nullptr, 10) : 0ull;
+        }();
+        static const double cycle_after = [] {
+            const char *v = recomp_env("D3D9_SKIP_AFTER_S");
+            return v ? strtod(v, nullptr) : -1.0;
+        }();
+        static const double first_draw = CACurrentMediaTime();
+        static uint64_t cycle_from = cycle_after < 0 ? cycle_from_env : ~0ull;
+        if (cycle && cycle_from == ~0ull && CACurrentMediaTime() - first_draw >= cycle_after) {
+            cycle_from = (presents_ / cycle + 1) * cycle;
+            fprintf(stderr, "d3d9 metal: skip cycle starts at present %llu\n",
+                    (unsigned long long)cycle_from);
+        }
+        if (cycle && d.label)
+            labels_seen_.insert(d.label);
+        if (cycle && d.label && cycle_from != ~0ull && presents_ >= cycle_from + cycle) {
+            const uint64_t step = (presents_ - cycle_from) / cycle - 1;
+            auto it = labels_seen_.begin();
+            std::advance(it, step % labels_seen_.size());
+            if (step != cycle_step_) {
+                cycle_step_ = step;
+                fprintf(stderr, "d3d9 metal: from present %llu skip %s\n",
+                        (unsigned long long)presents_, it->c_str());
+            }
+            if (*it == d.label)
+                return;
+        }
         if (!ensure_pass(d.target)) {
             skip("no render pass");
             return;
@@ -669,7 +801,8 @@ class Renderer final : public D9Backend {
         {
             uint64_t strides = 0;
             for (int i = 0; i < 8; ++i)
-                strides = strides * 1099511628211ull + d.stream[i].stride;
+                strides = (strides * 1099511628211ull + d.stream[i].stride) * 31 +
+                          d.stream[i].instance_rate;
             vkey = mix(vkey, strides);
         }
         MTLVertexDescriptor *vdesc = vertex_descriptor(d, vp, vkey, ascale);
@@ -731,6 +864,8 @@ class Renderer final : public D9Backend {
             int cull = rs[22] == 2   ? (int)MTLCullModeFront
                        : rs[22] == 3 ? (int)MTLCullModeBack
                                      : (int)MTLCullModeNone;
+            if (probing() && recomp_env("D3D9_PROBE_NO_CULL"))
+                cull = (int)MTLCullModeNone;
             if (cull != es_.cull) {
                 [enc_ setCullMode:(MTLCullMode)cull];
                 es_.cull = cull;
@@ -744,11 +879,14 @@ class Renderer final : public D9Backend {
         float bias, slope;
         memcpy(&bias, &rs[195], 4);
         memcpy(&slope, &rs[175], 4);
-        // D3D's DEPTHBIAS is in depth units; Metal's in units of the minimum resolvable
-        // difference, which for a float depth buffer is tiny, so scale it up.
-        if (!(bias == es_.bias && slope == es_.slope)) {
-            [enc_ setDepthBias:bias * 16777215.0f slopeScale:slope clamp:0.0f];
-            es_.bias = bias;
+        // D3D's DEPTHBIAS is an absolute depth offset. Metal's constant bias is in
+        // units of the minimum resolvable difference, which for the float depth
+        // formats every target here uses shrinks with the depth itself: a shadow
+        // map's small light-space depths got a fraction of the game's bias, and
+        // the terrain shadowed itself in shifting patches. The vertex shader adds
+        // the constant part (D9VSParams halfpix.z); Metal keeps only the slope.
+        if (slope != es_.slope) {
+            [enc_ setDepthBias:0.0f slopeScale:slope clamp:0.0f];
             es_.slope = slope;
         }
         const double s = pass_scale_;
@@ -776,6 +914,7 @@ class Renderer final : public D9Backend {
         // Wine does, so an edge never lands exactly on a pixel centre.
         vparams.halfpix[0] = d.viewport[2] ? (63.0f / 64.0f) / d.viewport[2] : 0.0f;
         vparams.halfpix[1] = d.viewport[3] ? -(63.0f / 64.0f) / d.viewport[3] : 0.0f;
+        vparams.halfpix[2] = bias;
         memcpy(vparams.ascale, ascale, sizeof ascale);
         [enc_ setVertexBytes:&vparams length:sizeof vparams atIndex:17];
         set_constants(true, d.vconst, d.vconst_count, vp);
@@ -832,10 +971,33 @@ class Renderer final : public D9Backend {
                 [enc_ setFragmentTexture:use atIndex:s];
                 es_.texture[s] = use;
             }
-            id<MTLSamplerState> smp = sampler(d.sampler_state + s * 14);
+            id<MTLSamplerState> smp = sampler(d.sampler_state + s * 14, depth);
             if (smp != es_.sampler[s]) {
                 [enc_ setFragmentSamplerState:smp atIndex:s];
                 es_.sampler[s] = smp;
+            }
+        }
+        // vs_3_0 vertex texture fetch: the vertex samplers are pipeline
+        // stages 16-19 and the vertex function's textures 0-3.
+        if (vp.sampler_mask < 0)
+            vp.sampler_mask = d9msl::pixel_sampler_mask(vp);
+        for (uint32_t s = 0; s < 4; ++s) {
+            if (!((uint32_t)vp.sampler_mask >> s & 1))
+                continue;
+            Tex *t = d.sampler_texture[16 + s] ? tex_ptr(d.sampler_texture[16 + s]) : nullptr;
+            const bool cube = vp.samplers.count(s) && vp.samplers.at(s) == d9sh::S_CUBE;
+            id<MTLTexture> tex = t && !t->depth && t->cube == cube ? t->texture : nil;
+            if (tex)
+                t->used = serial_;
+            id<MTLTexture> use = tex ? tex : placeholder(cube);
+            if (use != es_.vtexture[s]) {
+                [enc_ setVertexTexture:use atIndex:s];
+                es_.vtexture[s] = use;
+            }
+            id<MTLSamplerState> smp = sampler(d.sampler_state + (16 + s) * 14);
+            if (smp != es_.vsampler[s]) {
+                [enc_ setVertexSamplerState:smp atIndex:s];
+                es_.vsampler[s] = smp;
             }
         }
 
@@ -861,6 +1023,35 @@ class Renderer final : public D9Backend {
         if (vdesc_needs_zero_)
             [enc_ setVertexBuffer:zero_ offset:0 atIndex:8];
         encode_primitives(d);
+        // RECOMP_D3D9_PROBE_PIXEL=x,y (guest pixels): in the probed frame, read
+        // that pixel of the target after every draw and log each change, so
+        // the draw that paints a wrong colour names itself.
+        static const char *probe_pixel = recomp_env("D3D9_PROBE_PIXEL");
+        if (probe_pixel && probing() && pass_color_[0] &&
+            pass_color_[0].pixelFormat == MTLPixelFormatBGRA8Unorm &&
+            pass_color_[0].storageMode != MTLStorageModePrivate) {
+            int px = 0, py = 0;
+            sscanf(probe_pixel, "%d,%d", &px, &py);
+            id<MTLTexture> t = pass_color_[0];
+            const uint32_t x = (uint32_t)(px * pass_scale_), y = (uint32_t)(py * pass_scale_);
+            if (x < t.width && y < t.height && t.width >= 640) {
+                settle(serial_);
+                uint8_t bgra[4] = {};
+                [t getBytes:bgra
+                    bytesPerRow:4 * t.width
+                     fromRegion:MTLRegionMake2D(x, y, 1, 1)
+                    mipmapLevel:0];
+                const uint32_t v = bgra[2] << 16 | bgra[1] << 8 | bgra[0];
+                if (v != probe_pixel_last_)
+                    fprintf(stderr,
+                            "probe pixel %d,%d after draw %llu %s (vs %016llx ps %016llx): "
+                            "%06x -> %06x\n",
+                            px, py, (unsigned long long)draws_, d.label ? d.label : "-",
+                            (unsigned long long)d.vs_key, (unsigned long long)d.ps_key,
+                            probe_pixel_last_, v);
+                probe_pixel_last_ = v;
+            }
+        }
         ++draws_;
         if (probing()) {
             char vs_hash[20], ps_hash[20];
@@ -873,14 +1064,59 @@ class Renderer final : public D9Backend {
                 stderr,
                 "probe draw %llu: rt %u/%u/%u depth %u vp %d,%d %dx%d prim %u x%u start %u base %d "
                 "ib %u stream0 %u+%u/%u inline %u vs %s ps %s z %u/%u/%u cull %u blend %u %u/%u "
-                "cw %x atest %u/%u fog %u tex0 %u c0 %g %g %g %g %s\n",
+                "cw %x atest %u/%u fog %u tex %u,%u,%u,%u c0 %g %g %g %g %s\n",
                 (unsigned long long)draws_, d.target.color[0].id, d.target.color[0].face,
                 d.target.color[0].level, d.target.depth.id, d.viewport[0], d.viewport[1],
                 d.viewport[2], d.viewport[3], d.primitive, d.primitive_count, d.start,
                 d.base_vertex, d.index_buffer, d.stream[0].buffer, d.stream[0].offset,
                 d.stream[0].stride, d.inline_bytes, vs_hash, ps_hash, rs[7], rs[14], rs[23], rs[22],
                 rs[27], rs[19], rs[20], rs[168], rs[15], rs[25], rs[28], d.sampler_texture[0],
-                c0[0], c0[1], c0[2], c0[3], d.label ? d.label : "-");
+                d.sampler_texture[1], d.sampler_texture[2], d.sampler_texture[3], c0[0], c0[1],
+                c0[2], c0[3], d.label ? d.label : "-");
+            const char *trace_ps = recomp_env("D3D9_PROBE_PIXEL_SHADER");
+            if (trace_ps && strtoull(trace_ps, nullptr, 16) == ps_key && d.pconst)
+                for (uint32_t i = 0; i < std::min<uint32_t>(d.pconst_count, 10); ++i)
+                    fprintf(stderr, "probe ps c%u: %g %g %g %g\n", i, d.pconst[i * 4],
+                            d.pconst[i * 4 + 1], d.pconst[i * 4 + 2], d.pconst[i * 4 + 3]);
+            if (trace_ps && strtoull(trace_ps, nullptr, 16) == ps_key)
+                for (const auto &def : pp.defs)
+                    fprintf(stderr, "probe ps def c%u: %g %g %g %g\n", def.first, def.second[0],
+                            def.second[1], def.second[2], def.second[3]);
+            const char *trace_vs = recomp_env("D3D9_PROBE_VERTEX_SHADER");
+            if (trace_vs && strtoull(trace_vs, nullptr, 16) == vs_key) {
+                for (const auto &def : vp.defs)
+                    fprintf(stderr, "probe vs def c%u: %g %g %g %g\n", def.first, def.second[0],
+                            def.second[1], def.second[2], def.second[3]);
+                auto ib = buffers_.find(d.index_buffer);
+                if (ib != buffers_.end() && ib->second.buffer && d.index_size == 2 &&
+                    (size_t)(d.start + 6) * 2 <= ib->second.buffer.length) {
+                    const uint8_t *indices =
+                        (const uint8_t *)ib->second.buffer.contents + d.start * 2;
+                    fprintf(stderr, "probe indices:");
+                    for (unsigned i = 0; i < 6; ++i) {
+                        uint16_t index;
+                        memcpy(&index, indices + i * 2, 2);
+                        fprintf(stderr, " %u", index);
+                    }
+                    fprintf(stderr, "\n");
+                }
+                auto vb = buffers_.find(d.stream[0].buffer);
+                if (vb != buffers_.end() && vb->second.buffer && d.stream[0].stride &&
+                    d.stream[0].offset < vb->second.buffer.length) {
+                    const uint8_t *data =
+                        (const uint8_t *)vb->second.buffer.contents + d.stream[0].offset;
+                    size_t available = vb->second.buffer.length - d.stream[0].offset;
+                    for (unsigned i = 0; i < 4 && (i + 1) * d.stream[0].stride <= available; ++i) {
+                        fprintf(stderr, "probe vertex %u:", i);
+                        for (unsigned j = 0; j + 4 <= d.stream[0].stride && j < 48; j += 4) {
+                            uint32_t word;
+                            memcpy(&word, data + i * d.stream[0].stride + j, 4);
+                            fprintf(stderr, " %08x", word);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                }
+            }
         }
     }
 
@@ -995,6 +1231,58 @@ class Renderer final : public D9Backend {
         settle(serial_);
         for (auto &kv : textures_) {
             Tex &t = kv.second;
+            // A depth texture (a shadow map): its depth plane, stretched from
+            // its own nearest to farthest value onto grey levels.
+            if (t.texture && t.depth && t.desc.kind == HOST_D9_TEX_2D &&
+                (t.texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ||
+                 t.texture.pixelFormat == MTLPixelFormatDepth32Float)) {
+                const uint32_t w = (uint32_t)t.texture.width, h = (uint32_t)t.texture.height;
+                id<MTLBuffer> buf = [mtl_ newBufferWithLength:(NSUInteger)w * h * 4
+                                                      options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromTexture:t.texture
+                                 sourceSlice:0
+                                 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                  sourceSize:MTLSizeMake(w, h, 1)
+                                    toBuffer:buf
+                           destinationOffset:0
+                      destinationBytesPerRow:w * 4
+                    destinationBytesPerImage:(NSUInteger)w * h * 4
+                                     options:t.texture.pixelFormat ==
+                                                     MTLPixelFormatDepth32Float_Stencil8
+                                                 ? MTLBlitOptionDepthFromDepthStencil
+                                                 : MTLBlitOptionNone];
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                const float *z = (const float *)buf.contents;
+                float lo = 1e30f, hi = -1e30f;
+                size_t ones = 0;
+                for (size_t i = 0, n = (size_t)w * h; i < n; ++i) {
+                    if (z[i] >= 1.0f) {
+                        ++ones;
+                        continue;
+                    }
+                    lo = std::min(lo, z[i]);
+                    hi = std::max(hi, z[i]);
+                }
+                std::vector<uint8_t> rgb((size_t)w * h * 3);
+                for (size_t i = 0, n = (size_t)w * h; i < n; ++i) {
+                    const uint8_t v = z[i] >= 1.0f ? 255
+                                      : hi > lo    ? (uint8_t)(200.0f * (z[i] - lo) / (hi - lo))
+                                                   : 0;
+                    rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = v;
+                }
+                char path[1024];
+                snprintf(path, sizeof path, "%s/probe%s%s_%u_%ux%u_depth.ppm", host_dump_dir(),
+                         probe_tag_.empty() ? "" : "_", probe_tag_.c_str(), kv.first, w, h);
+                host_write_ppm(path, rgb.data(), (int)w, (int)h);
+                fprintf(stderr, "probe depth %u %ux%u: %zu at the far plane, rest %g..%g\n",
+                        kv.first, w, h, ones, lo, hi);
+                continue;
+            }
             if (!t.texture || t.info.pixel != MTLPixelFormatBGRA8Unorm ||
                 t.desc.kind != HOST_D9_TEX_2D)
                 continue;
@@ -1076,13 +1364,18 @@ class Renderer final : public D9Backend {
                 vp[3]);
         id<MTLTexture> c0 = texture_for(target.color[0]);
         id<MTLTexture> dz = texture_for(target.depth);
-        if (!c0)
+        // A depth-only pass (a shadow map behind D3D9's NULL colour format) has
+        // no colour texture and still clears its depth: skipping it left the
+        // shadow map holding every caster since the game began.
+        const HostD9Surface &sized = c0 ? target.color[0] : target.depth;
+        id<MTLTexture> st = c0 ? c0 : dz;
+        if (!st)
             return;
-        const Tex &ct = textures_[target.color[0].id];
-        int32_t lw = (int32_t)std::max<uint32_t>(ct.desc.width >> target.color[0].level, 1);
-        int32_t lh = (int32_t)std::max<uint32_t>(ct.desc.height >> target.color[0].level, 1);
+        const Tex &ct = textures_[sized.id];
+        int32_t lw = (int32_t)std::max<uint32_t>(ct.desc.width >> sized.level, 1);
+        int32_t lh = (int32_t)std::max<uint32_t>(ct.desc.height >> sized.level, 1);
         bool whole = count == 0 && vp[0] <= 0 && vp[1] <= 0 && vp[2] >= lw && vp[3] >= lh;
-        bool want_color = flags & 1, want_depth = (flags & 2) && dz,
+        bool want_color = (flags & 1) && c0, want_depth = (flags & 2) && dz,
              want_stencil = (flags & 4) && dz;
         float rgba[4] = {((color >> 16) & 255) / 255.0f, ((color >> 8) & 255) / 255.0f,
                          (color & 255) / 255.0f, ((color >> 24) & 255) / 255.0f};
@@ -1116,13 +1409,11 @@ class Renderer final : public D9Backend {
         [enc_ setDepthBias:0 slopeScale:0 clamp:0];
         int32_t tw = lw, th = lh; // quads are placed in guest pixels; the viewport scales them
         [enc_ setViewport:(MTLViewport){
-                              0, 0,
-                              (double)std::max<NSUInteger>(c0.width >> target.color[0].level, 1),
-                              (double)std::max<NSUInteger>(c0.height >> target.color[0].level, 1),
-                              0, 1}];
-        [enc_ setScissorRect:(MTLScissorRect){
-                                 0, 0, std::max<NSUInteger>(c0.width >> target.color[0].level, 1),
-                                 std::max<NSUInteger>(c0.height >> target.color[0].level, 1)}];
+                              0, 0, (double)std::max<NSUInteger>(st.width >> sized.level, 1),
+                              (double)std::max<NSUInteger>(st.height >> sized.level, 1), 0, 1}];
+        [enc_
+            setScissorRect:(MTLScissorRect){0, 0, std::max<NSUInteger>(st.width >> sized.level, 1),
+                                            std::max<NSUInteger>(st.height >> sized.level, 1)}];
         std::vector<int32_t> list;
         if (count && rects)
             list.assign(rects, rects + 4 * count);
@@ -1298,8 +1589,9 @@ class Renderer final : public D9Backend {
     }
     // Follow the drawable: once a different scale has been wanted for a
     // quarter of a second's worth of frames, every scaled target is made
-    // again at the new size, between frames. Their contents are redrawn by
-    // the game; a target it only draws now and then shows black once.
+    // again at the new size, between frames. Colour is stretched across: the
+    // game adds to some targets for as long as they live and never redraws
+    // them. Anno's map of explored land is one, and a cleared copy hid it.
     void follow_drawable() {
         const float want = wanted_scale();
         if (want <= 0 || std::fabs(want - scale_) < 0.01f) {
@@ -1320,8 +1612,20 @@ class Renderer final : public D9Backend {
                 ((kv.second.desc.usage & (HOST_D9_USAGE_RENDERTARGET | HOST_D9_USAGE_DEPTH)) &&
                  kv.second.desc.kind == HOST_D9_TEX_2D))
                 again.push_back(kv.second.desc);
-        for (const HostD9TextureDesc &d : again)
+        for (const HostD9TextureDesc &d : again) {
+            Tex &t = textures_[d.id];
+            if (!t.texture || t.depth || t.samples > 1) {
+                define(d);
+                continue;
+            }
+            const uint32_t old_id = 0xfffffff0u; // above the ids the shim gives out
+            textures_[old_id] = t;
+            t.imported = {};
             define(d);
+            const int32_t rect[4] = {0, 0, (int32_t)d.width, (int32_t)d.height};
+            stretch({old_id, 0, 0}, rect, {d.id, 0, 0}, rect, 2);
+            drop(old_id);
+        }
         fprintf(stderr, "d3d9: render targets now at %.2fx the game's size\n", scale_);
     }
 
@@ -1456,9 +1760,11 @@ class Renderer final : public D9Backend {
             dz = depth_for_size(dt->texture, pass_color_[0], 0, pass_samples_);
             depth_unmatched = true;
         }
-        if (dz && dz.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && pass_color_[0] &&
-            dz.width >= pass_color_[0].width >> t.color[0].level &&
-            dz.height >= pass_color_[0].height >> t.color[0].level) {
+        // With no colour attachment (a NULL-format target) the pass is the
+        // depth buffer alone, at its own size.
+        if (dz && dz.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 &&
+            (!any || (pass_color_[0] && dz.width >= pass_color_[0].width >> t.color[0].level &&
+                      dz.height >= pass_color_[0].height >> t.color[0].level))) {
             pass_depth_ = dz;
             if (dt)
                 dt->used = serial_ + (cmd_ ? 0 : 1);
@@ -1473,10 +1779,10 @@ class Renderer final : public D9Backend {
             rp.stencilAttachment.clearStencil = stencil & 0xff;
             rp.stencilAttachment.storeAction = MTLStoreActionStore;
         }
-        if (!any)
+        if (!any && !pass_depth_)
             return false;
         // Metal requires every attachment to be the same size.
-        if (pass_depth_ &&
+        if (pass_depth_ && pass_color_[0] &&
             (pass_depth_.width !=
                  std::max<NSUInteger>(pass_color_[0].width >> t.color[0].level, 1) ||
              pass_depth_.height !=
@@ -1498,7 +1804,11 @@ class Renderer final : public D9Backend {
         es_ = EncoderState{};
         [enc_ setFrontFacingWinding:MTLWindingClockwise];
         pass_target_ = t;
-        pass_scale_ = textures_[t.color[0].id].scale;
+        // A depth-only pass (a NULL-format colour target, which has no storage
+        // and so no scale) renders at its depth buffer's scale. At the colour
+        // target's 1.0 a scaled shadow map was filled only in one corner, and
+        // shadows slid away from their objects as the camera zoomed out.
+        pass_scale_ = !any && dt ? dt->scale : textures_[t.color[0].id].scale;
         return enc_ != nil;
     }
     void end_pass() {
@@ -1593,14 +1903,15 @@ class Renderer final : public D9Backend {
     }
 
     void set_scissor(bool on, const int32_t sc[4]) {
+        // A depth-only pass is as large as its depth buffer.
         NSUInteger tw =
             pass_color_[0]
                 ? std::max<NSUInteger>(pass_color_[0].width >> pass_target_.color[0].level, 1)
-                : 1;
+                : (pass_depth_ ? pass_depth_.width : 1);
         NSUInteger th =
             pass_color_[0]
                 ? std::max<NSUInteger>(pass_color_[0].height >> pass_target_.color[0].level, 1)
-                : 1;
+                : (pass_depth_ ? pass_depth_.height : 1);
         MTLScissorRect r = {0, 0, tw, th};
         if (on) {
             const float s = pass_scale_;
@@ -1634,7 +1945,8 @@ class Renderer final : public D9Backend {
             pixel ? d9msl::pixel_source(p, v, &src, &why) : d9msl::vertex_source(p, &src, &why);
         if (const char *dir = recomp_env("D3D9_SHADER_DUMP"); dir && ok) {
             char path[1024];
-            snprintf(path, sizeof path, "%s/%016llx.msl", dir, (unsigned long long)key);
+            snprintf(path, sizeof path, "%s/%016llx_%016llx.msl", dir, (unsigned long long)code_key,
+                     (unsigned long long)key);
             if (FILE *f = fopen(path, "w")) {
                 fputs(src.c_str(), f);
                 fclose(f);
@@ -1720,7 +2032,12 @@ class Renderer final : public D9Backend {
                 continue;
             uint32_t stride = d.stream[s].stride ? d.stream[s].stride : stream_end[s];
             desc.layouts[s].stride = std::max(stride, stream_end[s]);
-            desc.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+            if (d.stream[s].instance_rate) {
+                desc.layouts[s].stepFunction = MTLVertexStepFunctionPerInstance;
+                desc.layouts[s].stepRate = d.stream[s].instance_rate;
+            } else {
+                desc.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+            }
         }
         if (zero) {
             desc.layouts[8].stride = 16;
@@ -1891,8 +2208,10 @@ class Renderer final : public D9Backend {
         return st;
     }
 
-    id<MTLSamplerState> sampler(const uint32_t *st) {
-        uint64_t key = fnv(st, 14 * sizeof(uint32_t));
+    // A depth stage samples with a less-equal comparison (a shadow lookup)
+    // but keeps the stage's addressing, border and filtering.
+    id<MTLSamplerState> sampler(const uint32_t *st, bool compare = false) {
+        uint64_t key = fnv(st, 14 * sizeof(uint32_t)) ^ (compare ? 1 : 0);
         auto it = samplers_.find(key);
         if (it != samplers_.end())
             return it->second;
@@ -1912,6 +2231,8 @@ class Renderer final : public D9Backend {
         sd.borderColor = (border >> 24) < 128  ? MTLSamplerBorderColorTransparentBlack
                          : (border & 0xffffff) ? MTLSamplerBorderColorOpaqueWhite
                                                : MTLSamplerBorderColorOpaqueBlack;
+        if (compare)
+            sd.compareFunction = MTLCompareFunctionLessEqual;
         id<MTLSamplerState> s = [mtl_ newSamplerStateWithDescriptor:sd];
         samplers_[key] = s;
         return s;
@@ -2060,7 +2381,7 @@ class Renderer final : public D9Backend {
                                   indexType:itype
                                 indexBuffer:b->second.buffer
                           indexBufferOffset:d.start * isize
-                              instanceCount:1
+                              instanceCount:std::max(1u, d.instance_count)
                                  baseVertex:d.base_vertex
                                baseInstance:0];
             } else {
@@ -2071,7 +2392,8 @@ class Renderer final : public D9Backend {
                                  indexCount:count
                                   indexType:itype
                                 indexBuffer:b
-                          indexBufferOffset:transient_used_ - ((count * isize + 15) & ~15u)];
+                          indexBufferOffset:transient_used_ - ((count * isize + 15) & ~15u)
+                              instanceCount:std::max(1u, d.instance_count)];
             }
             return;
         }
@@ -2191,12 +2513,14 @@ class Renderer final : public D9Backend {
         __unsafe_unretained id<MTLDepthStencilState> depth = nil;
         int cull = -1, fill = -1;
         uint32_t stencil_ref = 0xffffffffu;
-        float bias = NAN, slope = NAN;
+        float slope = NAN;
         bool viewport_valid = false, scissor_valid = false;
         MTLViewport viewport{};
         MTLScissorRect scissor{};
         __unsafe_unretained id<MTLTexture> texture[16] = {};
         __unsafe_unretained id<MTLSamplerState> sampler[16] = {};
+        __unsafe_unretained id<MTLTexture> vtexture[4] = {};
+        __unsafe_unretained id<MTLSamplerState> vsampler[4] = {};
     };
     EncoderState es_;
     std::unordered_map<uint32_t, Buf> buffers_;
@@ -2211,6 +2535,9 @@ class Renderer final : public D9Backend {
     uint64_t report_frames_ = 0, report_draws_ = 0;
     std::map<std::string, uint64_t> skips_;
     std::set<std::string> undecoded_;
+    std::set<std::string> labels_seen_, layouts_seen_;
+    uint64_t cycle_step_ = ~0ull;
+    uint32_t probe_pixel_last_ = 0;
     uint32_t last_presented_ = 0, last_w_ = 0, last_h_ = 0;
     std::mutex kept_mutex_;
     id<MTLTexture> kept_ = nil;

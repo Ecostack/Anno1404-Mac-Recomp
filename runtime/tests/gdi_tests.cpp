@@ -249,6 +249,19 @@ static void test_drawing() {
     call_import(&c, "GDI32.dll", "LineTo", {dc, 16, 16});
     check(call_import(&c, "GDI32.dll", "GetPixel", {dc, 8, 16}) == 0,
           "R2_XORPEN restores line pixels");
+    call_import(&c, "GDI32.dll", "SetROP2", {dc, 13});
+    call_import(&c, "GDI32.dll", "PatBlt", {dc, 0, 0, 32, 32, 0x00000042});
+    const int32_t arch[] = {2, 4, 26, 4, 26, 28};
+    for (uint32_t i = 0; i < 6; ++i)
+        wr32(s + 128 + 4 * i, uint32_t(arch[i]));
+    call_import(&c, "GDI32.dll", "MoveToEx", {dc, 2, 28, 0});
+    check(call_import(&c, "GDI32.dll", "PolyBezierTo", {dc, s + 128, 3}) == 1 &&
+              call_import(&c, "GDI32.dll", "GetPixel", {dc, 14, 10}) == 0xff,
+          "PolyBezierTo draws the curve through its midpoint");
+    check(call_import(&c, "GDI32.dll", "GetPixel", {dc, 2, 10}) == 0,
+          "PolyBezierTo does not draw the control polygon");
+    check(call_import(&c, "GDI32.dll", "PolyBezierTo", {dc, s + 128, 2}) == 0,
+          "PolyBezierTo refuses a partial segment");
     uint32_t rgn = call_import(&c, "GDI32.dll", "CreateRectRgn", {2, 3, 7, 9});
     check(rgn && call_import(&c, "GDI32.dll", "GetRgnBox", {rgn, s}) == 2 && rd32(s) == 2 &&
               rd32(s + 12) == 9,
@@ -1065,6 +1078,46 @@ static void test_memory_truetype_font() {
     uint32_t hwnd = make_test_window(&c, s, 256, 128);
     uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
     call_import(&c, "GDI32.dll", "SelectObject", {dc, font});
+    memset(g_mem + s + 0x300, 0xa5, 64);
+    check(call_import(&c, "GDI32.dll", "GetCharABCWidthsW", {dc, 'A', 'B', s + 0x304}) == 1 &&
+              rd32(s + 0x304) == 10 && rd32(s + 0x308) == 40 && rd32(s + 0x30c) == 10 &&
+              rd32(s + 0x310) == 10 && rd32(s + 0x314) == 80 && rd32(s + 0x318) == 10 &&
+              rd32(s + 0x300) == 0xa5a5a5a5 && rd32(s + 0x31c) == 0xa5a5a5a5,
+          "TrueType ABC widths match the fixture's design geometry and preserve guards");
+    check(call_import(&c, "GDI32.dll", "GetCharWidth32A", {dc, 'A', 'B', s + 0x324}) == 1 &&
+              rd32(s + 0x324) == 60 && rd32(s + 0x328) == 100,
+          "ANSI advance widths match real selected-face advances");
+    check(call_import(&c, "GDI32.dll", "GetCharABCWidthsW", {dc, 'B', 'A', s + 0x304}) == 0 &&
+              call_import(&c, "GDI32.dll", "GetCharWidth32A", {dc, 'A', 'B', GUEST_SIZE - 4}) == 0,
+          "font width queries reject reversed ranges and guest overruns");
+    // GGO_NATIVE through an identity MAT2: 'A' is one closed contour, a run
+    // of lines around the 40x70 pixel box at x 10, in 16.16 FIXED points.
+    const uint32_t mat = s + 0x340, gm = s + 0x360, outline = s + 0x400;
+    wr32(mat, 0x10000);
+    wr32(mat + 4, 0);
+    wr32(mat + 8, 0);
+    wr32(mat + 12, 0x10000);
+    uint32_t need = call_import(&c, "GDI32.dll", "GetGlyphOutlineW", {dc, 'A', 2, gm, 0, 0, mat});
+    check(need == 52 && rd32(gm) == 40 && rd32(gm + 4) == 70 && rd32(gm + 8) == 10 &&
+              rd32(gm + 12) == 70 && rd16(gm + 16) == 60,
+          "GGO_NATIVE asks for %u bytes; GLYPHMETRICS %ux%u at (%d,%d), advance %u", need, rd32(gm),
+          rd32(gm + 4), int32_t(rd32(gm + 8)), int32_t(rd32(gm + 12)), rd16(gm + 16));
+    bool box = call_import(&c, "GDI32.dll", "GetGlyphOutlineW",
+                           {dc, 'A', 2, gm, need, outline, mat}) == need &&
+               rd32(outline) == need && rd32(outline + 4) == 24 &&
+               rd32(outline + 16) == (1u | (4u << 16));
+    for (uint32_t i = 0; i < 5 && box; ++i) {
+        uint32_t p = i == 0 ? outline + 8 : outline + 20 + 8 * (i - 1);
+        int32_t x = int32_t(rd32(p)), y = int32_t(rd32(p + 4));
+        box = (x == 10 << 16 || x == 50 << 16) && (y == 0 || y == 70 << 16);
+    }
+    check(box, "the outline is one TT_POLYGON_TYPE contour of four lines on the box corners");
+    check(call_import(&c, "GDI32.dll", "GetGlyphOutlineW", {dc, 'A', 2, gm, 8, outline, mat}) ==
+              0xffffffffu,
+          "a buffer too small for the outline is GDI_ERROR");
+    check(call_import(&c, "GDI32.dll", "GetGlyphOutlineW", {dc, 'A', 6, gm, 0, 0, mat}) ==
+              0xffffffffu,
+          "the bitmap formats stay unavailable");
     gm_put_wstr(s + 0x200, "AB", 8);
     call_import(&c, "GDI32.dll", "GetTextExtentPoint32W", {dc, s + 0x200, 2, s + 0x220});
     check(rd32(s + 0x220) == 160 && rd32(s + 0x224) == 100,
@@ -1106,6 +1159,7 @@ static void test_memory_truetype_font() {
 static void test_windows_face_substitute() {
     X86 c;
     loader_init_context(&c);
+    os_setenv("RECOMP_HOST_FONTS", "0");
     uint32_t s = 0x00340000;
     uint32_t hwnd = make_test_window(&c, s, 256, 128);
     uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
@@ -1130,13 +1184,92 @@ static void test_windows_face_substitute() {
     check((w = width("Tahoma", 700)) == 123, "a bold request takes the semibold (%u)", w);
     check((w = width("Courier New", 400)) == 96, "a fixed-pitch face keeps the 8x16 cells (%u)", w);
     check((w = width("RecompUnknown", 400)) == 96, "an unknown face keeps the 8x16 cells (%u)", w);
+    // With host fonts allowed, a Windows core face the host has is drawn
+    // with the host's copy: Georgia is neither Open Sans nor the cells.
+    os_unsetenv("RECOMP_HOST_FONTS");
+    bool host_georgia = false;
+    for (int i = 0; os_font_dir(i) && !host_georgia; ++i) {
+        OsStat st{};
+        host_georgia = os_stat((std::string(os_font_dir(i)) + "/Georgia.ttf").c_str(), &st) == 0;
+    }
+    if (host_georgia) {
+        w = width("GEORGIA", 400);
+        check(w != 96 && w != 118, "Georgia is drawn with the host's Georgia (%u)", w);
+        check(width("Georgia", 700) != w, "a bold Georgia takes the host's bold face");
+        // Descenders stay inside the character cell, as Windows' hinted
+        // glyphs do: a font atlas packs the next row tmHeight below.
+        for (int32_t height = 14; height <= 30; ++height) {
+            memset(g_mem + s + 0x100, 0, 92);
+            wr32(s + 0x100, uint32_t(height));
+            wr32(s + 0x100 + 16, 400);
+            gm_put_wstr(s + 0x100 + 28, "Georgia", 32);
+            uint32_t font = call_import(&c, "GDI32.dll", "CreateFontIndirectW", {s + 0x100});
+            uint32_t old = call_import(&c, "GDI32.dll", "SelectObject", {dc, font});
+            call_import(&c, "GDI32.dll", "GetTextMetricsA", {dc, s + 0x280});
+            const uint32_t cell = rd32(s + 0x280);
+            call_import(&c, "GDI32.dll", "PatBlt", {dc, 0, 0, 256, 128, 0x00000042});
+            call_import(&c, "GDI32.dll", "SetTextColor", {dc, 0xffffff});
+            call_import(&c, "GDI32.dll", "SetBkMode", {dc, 1});
+            gm_put_wstr(s + 0x2c0, "g_yjp", 8);
+            wr32(s + 0x2e0, 0);
+            wr32(s + 0x2e4, 0);
+            wr32(s + 0x2e8, 256);
+            wr32(s + 0x2ec, cell);
+            call_import(&c, "USER32.dll", "DrawTextW", {dc, s + 0x2c0, 5, s + 0x2e0, 0x920});
+            bool below = false, inside = false;
+            for (int32_t x = 0; x < 256; ++x) {
+                below |= call_import(&c, "GDI32.dll", "GetPixel", {dc, uint32_t(x), cell}) != 0;
+                inside |=
+                    call_import(&c, "GDI32.dll", "GetPixel", {dc, uint32_t(x), cell - 2}) != 0;
+            }
+            call_import(&c, "GDI32.dll", "SelectObject", {dc, old});
+            call_import(&c, "GDI32.dll", "DeleteObject", {font});
+            if (!check(inside && !below, "height %d: descenders end inside the %u-pixel cell",
+                       height, cell))
+                break;
+        }
+    } else {
+        printf("  [skip] the host has no Georgia\n");
+    }
     call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
     call_import(&c, "USER32.dll", "DestroyWindow", {hwnd});
+}
+static void test_file_font() {
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-file-font-XXXXXX", os_temp_dir());
+    if (!check(os_mkdtemp(dir) == 0, "creates isolated file-font fixture"))
+        return;
+    std::string path = std::string(dir) + "/font.ttf";
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!check(f != nullptr, "opens file-font fixture"))
+        return;
+    bool wrote = fwrite(kTestFontTtf, 1, sizeof kTestFontTtf, f) == sizeof kTestFontTtf;
+    fclose(f);
+    check(wrote, "writes known TrueType fixture");
+    std::string old = win32_game_dir();
+    win32_init(dir);
+    X86 c;
+    loader_init_context(&c);
+    uint32_t s = 0x00340000;
+    gm_put_str(s, "font.ttf", 64);
+    check(call_import(&c, "GDI32.dll", "AddFontResourceExA", {s, 0x10, 0}) == 1,
+          "ANSI file font registers a real TrueType face with balanced ABI");
+    gm_put_wstr(s, "font.ttf", 64);
+    check(call_import(&c, "GDI32.dll", "AddFontResourceExW", {s, 0x10, 0}) == 1,
+          "UTF16 file font registers a real face");
+    gm_put_str(s, "missing.ttf", 64);
+    check(call_import(&c, "GDI32.dll", "AddFontResourceExA", {s, 0x10, 0}) == 0 &&
+              call_import(&c, "GDI32.dll", "AddFontResourceExA", {s, 0x10, 1}) == 0,
+          "missing fonts and reserved argument fail");
+    win32_init(old);
+    os_unlink(path.c_str());
+    os_rmdir(dir);
 }
 int main(int argc, char **argv) {
     mem_init();
     imports_init();
     test_model();
+    test_file_font();
     if (argc < 2) {
         test_text();
         test_draw_text();

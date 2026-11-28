@@ -43,6 +43,9 @@ void host_display_present_window(const uint32_t *argb, int w, int h);
 // on - when a Present with a sync interval returns. Zero on a headless
 // presenter. The caller waits in the scheduler, never in the host.
 double host_present_refresh_delay(int intervals);
+// Seconds a vsynced present waits so that it does not share a refresh with
+// the one before; zero when it would not, or on a headless presenter.
+double host_present_vsync_delay(int intervals);
 bool ddraw_gdi_primary_active(void);
 #ifdef __cplusplus
 }

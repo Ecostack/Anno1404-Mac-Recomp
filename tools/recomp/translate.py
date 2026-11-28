@@ -45,6 +45,31 @@ VISUAL_ANIMATION_READS = frozenset()
 EXTRA_ENTRY_POINTS = frozenset()
 RESUMABLE_STACKS = False
 FUNCTION_ALIGNMENT = 16
+#: [translate] flag_liveness: "straight" (the default) keeps all six flags
+#: live at every call, return and jump; "cfg" follows branches and jump
+#: tables inside a function and lets a CALL define the flags, so a flag write
+#: nothing inside the function reads before the next CALL or overwrite is
+#: dropped. Flags stay live wherever control leaves the function.
+#: "cfg-ret" is "cfg" for a compiler whose callers never read the flags a
+#: function returns with (MSVC): the flags are dead at RET too.
+FLAG_LIVENESS = os.environ.get("RECOMP_FLAG_LIVENESS", "straight")
+
+#: Every generated function reads the arena base once into gm_, and the guest
+#: memory accessors in its chunk take that copy (x86.h's _m forms). A store
+#: through the arena may alias any global, so an accessor reading g_mem itself
+#: reloaded it before each guest access; a local the compiler keeps in a
+#: register. g_mem never changes while guest code runs.
+ARENA_LOCAL = "uint8_t *const gm_ = g_mem;"
+# The context parameter of every generated body. The registers live in *c,
+# and a guest store is a byte store through gm_, which as far as the compiler
+# knows may land in *c: without restrict every store made it reload every
+# register it had read. Contexts are host memory, never the arena, and every
+# runtime routine that reads one is handed c, so the promise holds.
+CTX_PARAM = "X86 *restrict c"
+CHUNK_MEMORY_PROLOGUE = "".join(
+    "#define %s(...) %s_m(gm_, __VA_ARGS__)\n" % (n, n)
+    for n in ("rd8", "rd16", "rd32", "rd64", "wr8", "wr16", "wr32", "wr64",
+              "rdf32", "rdf64", "wrf32", "wrf64")) + "\n"
 
 #: game.toml [translate] rewrites: an instruction's memory operand moved to a
 #: free address, and the words the loader seeds before the game runs.
@@ -81,8 +106,9 @@ def configure_module(cfg, key):
     reads, no curated symbols (those describe the executable)."""
     global LISTINGS, FUNCS_TSV, BINARY, CURATED, ANIMATION_COUNTER, VISUAL_ANIMATION_READS
     global EXTRA_ENTRY_POINTS, FUNCTION_ALIGNMENT, SYMBOL_PREFIX, AUX_MODULE
-    global RESUMABLE_STACKS
+    global RESUMABLE_STACKS, FLAG_LIVENESS
     RESUMABLE_STACKS = cfg["translate"].get("resumable_stacks", False)
+    FLAG_LIVENESS = cfg["translate"].get("flag_liveness", FLAG_LIVENESS)
     mods = {m["key"]: m for m in cfg.get("aux_modules", [])}
     if key not in mods:
         raise SystemExit("game.toml has no [modules.aux.%s]" % key)
@@ -128,8 +154,9 @@ def configure(cfg):
     ANIMATION_COUNTER = cfg["translate"]["animation_counter"]
     VISUAL_ANIMATION_READS = frozenset(cfg["translate"].get("volatile_reads", ()))
     global EXTRA_ENTRY_POINTS, FUNCTION_ALIGNMENT
-    global RESUMABLE_STACKS
+    global RESUMABLE_STACKS, FLAG_LIVENESS
     RESUMABLE_STACKS = cfg["translate"].get("resumable_stacks", False)
+    FLAG_LIVENESS = cfg["translate"].get("flag_liveness", FLAG_LIVENESS)
     EXTRA_ENTRY_POINTS = frozenset(int(a) for a in cfg["translate"].get("entry_points", ()))
     FUNCTION_ALIGNMENT = cfg["translate"].get("function_alignment", 16)
     global OPERAND_REDIRECTS, INSTRUCTION_PATCHES, DATA_SEEDS
@@ -443,6 +470,8 @@ MM_RE = re.compile(r"^MM([0-7])$")
 #: XMMn or YMMn register counts, plus the extension instructions that name
 #: none. AVX is included for the same reason: CPUID advertises it no more than
 #: SSE, and a runtime's AVX path (Delphi's Move has one) is never taken.
+#: The predicate compares, CMPLTPS..CMPORDSD, by predicate and lane form.
+SSE_CMP_RE = re.compile(r"^CMP(EQ|LT|LE|UNORD|NEQ|NLT|NLE|ORD)(PS|PD|SS|SD)$")
 VECTOR_REG_RE = re.compile(r"\b(?:[XY]?MM[0-7]|[xy]mmword)\b")
 #: AVX names registers and an operand size this translator does not parse,
 #: so it has to be recognised before the operands are.
@@ -636,7 +665,7 @@ LINE_RE = re.compile(r"^([0-9a-f]{8})  (\S+)(?: (.*))?$")
 
 
 class Insn(object):
-    __slots__ = ("addr", "mnem", "rep", "ops", "text", "raw")
+    __slots__ = ("addr", "mnem", "rep", "ops", "text", "raw", "inline_trap")
 
     def __init__(self, addr, mnem, rep, opstrs, raw):
         self.addr = addr
@@ -644,6 +673,7 @@ class Insn(object):
         self.rep = rep
         self.ops = opstrs
         self.raw = raw
+        self.inline_trap = False
 
     def __repr__(self):
         return "%08x %s %s" % (self.addr, self.mnem, ",".join(self.ops))
@@ -1033,9 +1063,21 @@ class Image(object):
         signals, a thunk qualifies: `atexit` is handed ten-byte
         `MOV ECX,obj / JMP dtor` stubs packed straight after their
         initializer's RET, unaligned and unpadded, and the CRT calls them at
-        exit."""
+        exit.  So does an address straight after a RET, whatever its alignment:
+        a table of hand-written allocator callbacks is packed that way, with no
+        padding between them."""
         return (self.looks_like_function(va) or self.looks_like_code_start(va)
-                or self.looks_like_thunk(va))
+                or self.looks_like_thunk(va) or self.follows_return(va))
+
+    def follows_return(self, va):
+        """Does `va` come right after a RET, and decode as an instruction?"""
+        if self.md is None or not self.is_exec(va) or va - 3 < self.base:
+            return False
+        at = va - self.base
+        if self.data[at - 1] != 0xc3 and self.data[at - 3] != 0xc2:
+            return False
+        got = list(self.md.disasm(self.data[at:at + 16], va, count=1))
+        return bool(got) and got[0].mnemonic not in ("int3", "hlt", "(bad)")
 
     def starts_with_utf16_run(self, va):
         """Four printable ASCII UTF-16 pairs in the first 16 bytes suggest data.
@@ -1171,6 +1213,56 @@ class Image(object):
     #: one.  Matching the shape rather than the address keeps this from
     #: depending on one build's layout.
     INITTERM_BODY = ("CALL EAX", "ADD ESI,0x4")
+
+    def eh4_scope_targets(self, functions):
+        """Filter and handler addresses named by MSVC EH4 scope tables.
+
+        An EH4 frame is set up by `PUSH table; CALL __SEH_prolog4` (or its _GS
+        variant): the helper publishes the record and the scope table names the
+        __except filters, __except blocks and __finally blocks. Nothing else
+        names that code - the CRT reaches it only through
+        _EH4_TransferToHandler - so Ghidra lists none of it. The table is
+        recognized by its shape, not by the helper's name: four cookie offsets
+        (the GS one -2 or a frame offset, the EH one a frame offset), then
+        records whose enclosing level is -2 or an earlier record, whose filter
+        is null (a __finally) or code, and whose handler is code.
+        """
+        signed = lambda v: ((v & 0xffffffff) ^ 0x80000000) - 0x80000000
+        in_data = lambda va: any(lo <= va < hi for lo, hi, _ in self.data_ranges)
+        out = set()
+        for fn in functions:
+            for i in range(1, len(fn.insns)):
+                call, push = fn.insns[i], fn.insns[i - 1]
+                if call.mnem != "CALL" or push.mnem != "PUSH" or not push.ops:
+                    continue
+                if Translator.branch_target(call) is None:
+                    continue
+                try:
+                    op = parse_operand(push.ops[0])
+                except TranslateError:
+                    continue
+                table = op.imm & 0xffffffff if op.kind == "imm" else None
+                if table is None or not in_data(table):
+                    continue
+                head = [self.rd32(table + 4 * k) for k in range(4)]
+                if None in head:
+                    continue
+                gs, eh = signed(head[0]), signed(head[2])
+                if not (gs == -2 or -0x100000 < gs < 0) or not -0x100000 < eh < 0:
+                    continue
+                found = []
+                for k in range(64):
+                    rec = [self.rd32(table + 16 + 12 * k + 4 * j) for j in range(3)]
+                    if None in rec:
+                        break
+                    enclosing, filt, handler = rec
+                    if (not (enclosing == 0xfffffffe or enclosing < k)
+                            or not (filt == 0 or self.is_exec(filt))
+                            or not self.is_exec(handler)):
+                        break
+                    found.extend(t for t in (filt, handler) if t)
+                out.update(found)
+        return out
 
     def initterm_tables(self, functions):
         """Ranges passed to __initterm, and every function pointer in them.
@@ -1343,8 +1435,9 @@ class Image(object):
     def _size_word(self, nbytes, mnem):
         if mnem.startswith("F") and mnem not in self.X87_INT:
             return {4: "float", 8: "double", 10: "extended double"}.get(nbytes)
+        # 16 is an SSE operand, which the listing grammar spells xmmword.
         return {1: "byte", 2: "word", 4: "dword", 8: "qword",
-                10: "extended double"}.get(nbytes)
+                10: "extended double", 16: "xmmword"}.get(nbytes)
 
     def _op_text(self, ci, op, mnem):
         import capstone.x86_const as X
@@ -1376,13 +1469,16 @@ class Image(object):
         """Build a listing Insn from a capstone instruction."""
         words = ci.mnemonic.split()
         rep = None
-        if words[0] in self.REP_PREFIX:
+        if words[0] == "lock" and len(words) > 1:
+            rep = "LOCK"
+            words = words[1:]
+        elif words[0] in self.REP_PREFIX:
             rep = self.REP_PREFIX[words[0]]
             words = words[1:]
         mnem = words[-1].upper()
         mnem = self.MNEM_ALIAS.get(mnem, mnem)
         ops = [self._op_text(ci, o, mnem) for o in ci.operands]
-        if rep or mnem in Translator.STRING_MNEM:
+        if (rep and rep != "LOCK") or mnem in Translator.STRING_MNEM:
             ops = []            # implicit ES:EDI / ESI operands carry nothing
         text = "%08x  %s%s%s" % (ci.address, mnem, "." + rep if rep else "",
                                  (" " + ",".join(ops)) if ops else "")
@@ -1401,7 +1497,7 @@ class Image(object):
     RECOVER_WINDOW = 0x8000
 
     def recover(self, start, listed, limit=None, bounds=None, boundaries=(),
-                may_pass=None):
+                may_pass=None, allow_inline_traps=False):
         """Decode the block at `start`, following its branches.
 
         Recursive descent rather than a linear sweep.  A sweep stops at the
@@ -1451,13 +1547,15 @@ class Image(object):
                 index = bisect_right(boundaries, va)
                 if index < len(boundaries) and ci.address + ci.size > boundaries[index]:
                     break  # Do not consume another candidate's first opcode byte.
-                if ci.mnemonic in ("int3", "hlt", "(bad)"):
+                if ci.mnemonic in ("int3", "hlt", "(bad)") and not (
+                        allow_inline_traps and ci.mnemonic == "int3"):
                     if bounds is not None:
                         self.md.detail = False
                         return []
                     break
                 try:
                     seen[va] = self.to_insn(ci)
+                    seen[va].inline_trap = allow_inline_traps and ci.mnemonic == "int3"
                 except TranslateError as e:
                     self.recover_errors.append(
                         "%08x: recovery abandoned at %08x: %s" % (start, ci.address, e))
@@ -1594,6 +1692,106 @@ def seh_restore_sites(fn):
     return result
 
 
+def seh_ebp_record_site(fn, i, image=None):
+    """Handler of an MSVC frame published as MOV FS:[0],reg after LEA reg,[EBP+d].
+
+    /GS bodies and the CRT's __SEH_prolog4 helper publish a record that is not
+    at ESP: a cookie, saved registers or locals are pushed after it. So prove
+    the address instead. From the function entry through the store the code
+    must be straight-line with no branch target, must push an immediate
+    handler and then the old chain head (PUSH FS:[0], or MOV r,FS:[0]; PUSH r),
+    and must derive EBP from ESP (MOV EBP,ESP or LEA EBP,[ESP+k]). ESP and
+    EBP are tracked relative to the entry ESP, and LEA reg,[EBP+d] must name
+    exactly the word holding the old chain head.
+    """
+    mov = fn.insns[i]
+    if i < 1 or mov.mnem != "MOV" or len(mov.ops) != 2:
+        return None
+    try:
+        dst, src = [parse_operand(op) for op in mov.ops]
+        if src.kind != "reg" or src.size != 32 or src.reg in (R_ESP, R_EBP):
+            return None
+        if dst.size is None:
+            dst.size = 32
+        if dst.base is not None or not seh_chain_operand(dst):
+            return None
+        targets = {Translator.branch_target(ins) for ins in fn.insns
+                   if ins.mnem in JCC or ins.mnem == "JMP"}
+        if any(not fn.contiguous[j] for j in range(i)) or any(
+                fn.insns[j].addr in targets for j in range(1, i + 1)):
+            return None
+        lea = parse_operand(fn.insns[i - 1].ops[0]) if fn.insns[i - 1].mnem == "LEA" else None
+        if lea is None or lea.kind != "reg" or lea.reg != src.reg or lea.size != 32:
+            return None
+        record = parse_operand(fn.insns[i - 1].ops[1])
+        if record.kind != "mem" or record.base != R_EBP or record.index is not None or record.seg:
+            return None
+        signed = lambda v: ((v & 0xffffffff) ^ 0x80000000) - 0x80000000
+        esp, ebp = 0, None   # relative to the entry ESP; None once unknown
+        handler = chain_reg = slot = None
+        for ins in fn.insns[:i - 1]:
+            m, ops = ins.mnem, [parse_operand(op) for op in ins.ops]
+            if m == "PUSH" and len(ops) == 1:
+                op = ops[0]
+                if op.kind == "mem" and op.size is None:
+                    op.size = 32
+                chain = ((op.kind == "reg" and op.size == 32 and op.reg == chain_reg)
+                         or (op.kind == "mem" and op.base is None and seh_chain_operand(op)))
+                if op.kind == "reg" and op.reg == R_ESP:
+                    return None
+                if esp is not None:
+                    esp -= 4
+                if slot is None and chain:
+                    if handler is None or esp is None:
+                        return None
+                    slot = esp
+                elif slot is None:
+                    # Only the push right before the old head is the handler.
+                    handler = op.imm & 0xffffffff if op.kind == "imm" else None
+                continue
+            if m == "POP":
+                return None
+            if len(ops) == 2 and ops[0].kind == "reg" and ops[0].reg in (R_ESP, R_EBP):
+                d, s = ops
+                if m == "MOV" and d.reg == R_EBP and s.kind == "reg" and s.reg == R_ESP:
+                    ebp = esp
+                elif (m == "LEA" and d.reg == R_EBP and s.kind == "mem" and s.base == R_ESP
+                      and s.index is None):
+                    ebp = None if esp is None else esp + signed(s.disp)
+                elif m in ("SUB", "ADD") and d.reg == R_ESP:
+                    if s.kind == "imm" and esp is not None:
+                        esp += -signed(s.imm) if m == "SUB" else signed(s.imm)
+                    else:
+                        esp = None      # a sized allocation; EBP still locates the record
+                else:
+                    return None
+                continue
+            if ops and ops[0].kind == "mem" and ops[0].seg == "FS":
+                return None             # another chain write before the publication
+            if ops and ops[0].kind == "reg" and ops[0].reg == chain_reg and slot is None:
+                if not (m == "MOV" and len(ops) == 2 and ops[1].kind == "mem"
+                        and ops[1].seg == "FS"):
+                    chain_reg = None
+            if m == "MOV" and len(ops) == 2:
+                d, s = ops
+                if (d.kind == "reg" and d.size == 32 and s.kind == "mem" and s.base is None
+                        and s.seg == "FS" and s.disp == 0 and slot is None):
+                    chain_reg = d.reg
+                continue
+            if m in ("XOR", "AND", "OR", "TEST", "CMP", "NOP"):
+                continue
+            return None
+        if slot is None or ebp is None or ebp + signed(record.disp) != slot:
+            return None
+        # A real image proves the handler is code; a synthetic one has no bytes.
+        is_exec = getattr(image, "is_exec", None) if getattr(image, "size", 0) else None
+        if handler in (0, 0xffffffff) or (is_exec is not None and not is_exec(handler)):
+            return None
+        return handler
+    except (TranslateError, IndexError):
+        return None
+
+
 def seh_frame_sites(fn, image=None):
     """Map establishing MOV/helper CALL indices to their handler addresses."""
     sites = {}
@@ -1626,6 +1824,45 @@ def seh_frame_sites(fn, image=None):
                 sites[i] = stub
     for i in range(2, len(fn.insns)):
         mov, push = fn.insns[i], fn.insns[i - 1]
+        if mov.mnem == "MOV" and mov.ops and "FS:" in mov.ops[0]:
+            handler = seh_ebp_record_site(fn, i, image)
+            if handler is not None:
+                sites[i] = handler
+                continue
+        # Some MSVC prologues read the old chain before pushing the scope
+        # state and handler, then initialize another register after saving
+        # the chain. Recognize this complete straight-line sequence too.
+        if i >= 5 and mov.mnem == "MOV" and len(mov.ops) == 2:
+            try:
+                dst, src = [parse_operand(op) for op in mov.ops]
+                read, state_push, handler_push, save, init = fn.insns[i - 5:i]
+                if (dst.base is None and seh_chain_operand(dst)
+                        and src.kind == "reg" and src.reg == R_ESP
+                        and src.size == 32 and all(fn.contiguous[j] for j in range(i - 5, i))
+                        and read.mnem == "MOV" and len(read.ops) == 2
+                        and state_push.mnem == handler_push.mnem == save.mnem == "PUSH"
+                        and init.mnem == "MOV" and len(init.ops) == 2):
+                    targets = {Translator.branch_target(ins) for ins in fn.insns
+                               if ins.mnem in JCC or ins.mnem == "JMP"}
+                    if any(fn.insns[j].addr in targets for j in range(i - 4, i + 1)):
+                        continue
+                    old, head = [parse_operand(op) for op in read.ops]
+                    state_op = parse_operand(state_push.ops[0])
+                    handler_op = parse_operand(handler_push.ops[0])
+                    saved = parse_operand(save.ops[0])
+                    init_dst, init_src = [parse_operand(op) for op in init.ops]
+                    if head.size is None:
+                        head.size = old.size
+                    if (old.kind == saved.kind == "reg" and old.size == saved.size == 32
+                            and old.reg == saved.reg and old.reg != R_ESP and head.base is None
+                            and seh_chain_operand(head)
+                            and state_op.kind == "imm" and state_op.imm & 0xffffffff == 0xffffffff
+                            and handler_op.kind == "imm" and init_dst.kind == "reg"
+                            and init_dst.reg != R_ESP and init_dst.size == 32
+                            and init_src.kind == "imm"):
+                        sites[i] = handler_op.imm
+            except (TranslateError, IndexError):
+                pass
         if mov.mnem != "MOV" or push.mnem != "PUSH" or len(mov.ops) != 2:
             continue
         try:
@@ -1635,8 +1872,25 @@ def seh_frame_sites(fn, image=None):
             # register operand can address a different TEB field.
             zero_base = dst.base if seh_zero_base(fn, i, dst.base) else 0
             if (not seh_chain_operand(dst, zero_base) or src.kind != "reg" or src.reg != 4
-                    or src.size != 32 or not seh_chain_operand(parse_operand(push.ops[0]), zero_base)
-                    or not fn.contiguous[i - 1]):
+                    or src.size != 32 or not push.ops or not fn.contiguous[i - 1]):
+                continue
+            saved = parse_operand(push.ops[0])
+            saved_chain = seh_chain_operand(saved, zero_base)
+            if not saved_chain and saved.kind == "reg" and saved.size == 32 and saved.reg != R_ESP:
+                # MSVC also saves the chain head with MOV reg,FS:[0]; PUSH
+                # reg. Prove the adjacent read, with no alternate entry that
+                # could skip it, before establishing a host checkpoint.
+                read = fn.insns[i - 2]
+                targets = {Translator.branch_target(ins) for ins in fn.insns
+                           if ins.mnem in JCC or ins.mnem == "JMP"}
+                if (read.mnem == "MOV" and len(read.ops) == 2 and fn.contiguous[i - 2]
+                        and push.addr not in targets and mov.addr not in targets):
+                    reg, head = [parse_operand(op) for op in read.ops]
+                    if head.size is None:
+                        head.size = reg.size
+                    saved_chain = (reg.kind == "reg" and reg.size == 32 and reg.reg == saved.reg
+                                   and seh_chain_operand(head, zero_base))
+            if not saved_chain:
                 continue
             for j in range(i - 2, max(-1, i - 4), -1):
                 prev = fn.insns[j]
@@ -1791,12 +2045,39 @@ class Translator(object):
             if len(self.seh_helpers) == before:
                 break
 
+    def padded_call(self, ins):
+        """A direct CALL with INT3 padding, and no translated code, behind it.
+
+        The per-site form of noreturn_callees_from's evidence, for bodies no
+        listing ends: a recovered EH4 __except block calling _exit, for one.
+        The compiler puts nothing after a call it knows never returns.
+        """
+        image = self.image
+        if image is None or not getattr(image, "size", 0):
+            return False
+        off = ins.addr - image.base       # CALL rel32: E8 and four bytes
+        return (0 <= off and off + 5 < len(image.data) and image.data[off] == 0xE8
+                and image.data[off + 5] == 0xCC
+                and ins.addr + 5 not in getattr(self, "all_insn_addrs", ()))
+
     def never_returns(self, ins):
-        """Is `ins` a direct CALL to a callee the listings show never returning?"""
+        """Does this CALL have no normal successor in the guest?"""
         if ins.mnem != "CALL":
             return False
         t = self.branch_target(ins)
-        return t is not None and t in self.noreturn_callees
+        if t is not None:
+            return t in self.noreturn_callees or self.padded_call(ins)
+        if len(ins.ops) != 1:
+            return False
+        op = parse_operand(ins.ops[0])
+        if (op.kind != "mem" or op.size != 32 or op.base is not None
+                or op.index is not None or op.seg is not None):
+            return False
+        name = getattr(self.image, "iat_names", {}).get(op.disp)
+        # These exit APIs cannot return normally. TerminateProcess can fail
+        # and RaiseException can resume through an exception handler, so they
+        # must keep a successor when called directly through the IAT.
+        return name in ("ExitProcess", "ExitThread", "FatalAppExitA", "FatalExit")
 
     @staticmethod
     def closed_noreturn_loop(fn):
@@ -2011,7 +2292,7 @@ class Translator(object):
         if t is not None and t not in fn.pushed_continuations:
             return [fn.index[t]] if t in fn.index else []
         nxt = i + 1 if (i + 1 < len(fn.insns) and fn.contiguous[i]) else None
-        if m == "INT3":
+        if m == "INT3" and not ins.inline_trap:
             # MSVC pads between functions with INT3, and a listing cut at a
             # call that never returns runs that padding into the next
             # function. Nothing falls out of the padding: the byte after it
@@ -2129,6 +2410,62 @@ class Translator(object):
                 continue
             d, u = flag_effect(fn.insns[i + 1])
             live_out[i] = (live_out[i + 1] - d) | u
+        return live_out
+
+    def flags_escape(self, fn, i):
+        """Can control leave the function, or go somewhere unknown, after i?
+        There every flag is live: a caller, a tail-called function or a code
+        path this body cannot see may read it."""
+        ins = fn.insns[i]
+        m = ins.mnem
+        t = self.push_ret_target(fn, i)
+        if t is not None and t not in fn.pushed_continuations:
+            return t not in fn.index
+        if m == "INT3" and not ins.inline_trap:
+            return False
+        if m == "RET":
+            # "cfg-ret": no caller reads the flags a function returns with.
+            return FLAG_LIVENESS != "cfg-ret"
+        if m == "JMP":
+            if ins.ops and ins.ops[0].startswith("0x"):
+                return int(ins.ops[0], 16) not in fn.index
+            return not self.jumptables.get((fn.addr, ins.addr))
+        if m in JCC:
+            t = self.branch_target(ins)
+            if t is None or t not in fn.index:
+                return True
+        # Falling through a listing gap or off the end goes elsewhere.
+        return not (i + 1 < len(fn.insns) and fn.contiguous[i])
+
+    def liveness_global(self, fn):
+        """Flag liveness over the function's control-flow graph ("cfg").
+
+        A CALL defines all six: a callee's own flags are stored at its RET,
+        where they are always live, so a helper that answers in the flags
+        (a Delphi string compare) is still read correctly; only flags set
+        before a call and expected to survive it are given up, which no
+        compiler emits."""
+        n = len(fn.insns)
+        succ = [self.successors(fn, i) for i in range(n)]
+        escape = [self.flags_escape(fn, i) for i in range(n)]
+        effect = [flag_effect(ins) for ins in fn.insns]
+        live_in = [NO_FLAGS] * n
+        live_out = [NO_FLAGS] * n
+        changed = True
+        while changed:
+            changed = False
+            for i in range(n - 1, -1, -1):
+                lo = ALL_FLAGS if escape[i] else NO_FLAGS
+                for k in succ[i]:
+                    lo = lo | live_in[k]
+                if fn.insns[i].mnem == "CALL":
+                    li = NO_FLAGS
+                else:
+                    d, u = effect[i]
+                    li = (lo - d) | u
+                if li != live_in[i] or lo != live_out[i]:
+                    live_in[i], live_out[i] = li, lo
+                    changed = True
         return live_out
 
     def liveness_cfg(self, fn, call_transparent=False):
@@ -2465,11 +2802,11 @@ class Translator(object):
             if target is not None and self.image.is_exec(target):
                 self.unlisted_targets.add(target)
             return
-        # Ghidra's recorded function size is sometimes far short of the real
-        # body, so bound recovery by a generous window past the entry rather
-        # than by fn.end.
-        if (not self.strict and target is not None
-                and fn.addr <= target < fn.addr + 0x10000):
+        # A bounded switch can reach shared cleanup before its entry or a
+        # case beyond 64 KiB in a large function. During discovery, request
+        # any executable target; the strict pass still requires recovery to
+        # establish an instruction boundary before the table can be emitted.
+        if not self.strict and target is not None and self.image.is_exec(target):
             self.unlisted_targets.add(target)
             return
         raise TranslateError(
@@ -2610,6 +2947,8 @@ class Translator(object):
         fn.seh_escapes = self.seh_escaping_returns(fn)
         if self.opts.eager_flags:
             live_out = [ALL_FLAGS] * len(fn.insns)
+        elif FLAG_LIVENESS in ("cfg", "cfg-ret"):
+            live_out = self.liveness_global(fn)
         else:
             live_out = self.liveness(fn)
         dead = self.dead_after_noreturn(fn, entries)
@@ -2654,7 +2993,8 @@ class Translator(object):
         if fn.addr in INTRINSIC_BODY:
             self.stats["_intrinsic_body"] += 1
             return ["/* runtime intrinsic */",
-                    "void fn_%08x(X86 *c) { %s }" % (fn.addr, INTRINSIC_BODY[fn.addr])]
+                    "void fn_%08x(%s) { %s %s }" % (fn.addr, CTX_PARAM, ARENA_LOCAL,
+                                                         INTRINSIC_BODY[fn.addr])]
         # Following branches can pull in addresses BELOW the entry, so the
         # first instruction in address order is not necessarily where this
         # function starts.  Jump to the entry explicitly rather than falling
@@ -2665,7 +3005,8 @@ class Translator(object):
             labels.add(fn.addr)
         prologue = 0                 # lines before the first instruction
         if entries:
-            out.append("static void body_%08x(X86 *c, uint32_t entry_) {" % fn.addr)
+            out.append("static void body_%08x(%s, uint32_t entry_) {" % (fn.addr, CTX_PARAM))
+            out.append("    " + ARENA_LOCAL)
             if fn.seh_escapes:
                 out.append("    uint64_t seh_mark_ = recomp_seh_frame_mark(c);")
             out.append("    switch (entry_) {")
@@ -2675,7 +3016,8 @@ class Translator(object):
                        "    default: break;")
             out.append("    }")
         else:
-            out.append("void fn_%08x(X86 *c) {" % fn.addr)
+            out.append("void fn_%08x(%s) {" % (fn.addr, CTX_PARAM))
+            out.append("    " + ARENA_LOCAL)
             if fn.seh_escapes:
                 out.append("    uint64_t seh_mark_ = recomp_seh_frame_mark(c);")
             if head:
@@ -2693,7 +3035,7 @@ class Translator(object):
             # functions: the byte after it belongs to whatever comes next, so
             # this body ends here rather than falling through into it.
             if (not fn.contiguous[i] and ins.mnem not in TERMINATORS
-                    and ins.mnem != "INT3" and not self.never_returns(ins)):
+                    and (ins.mnem != "INT3" or ins.inline_trap) and not self.never_returns(ins)):
                 t = fn.fallthrough[i]
                 self.stats["_listing_gap"] += 1
                 self.notes.append(
@@ -2704,7 +3046,7 @@ class Translator(object):
         # through into the next function.
         last_i = max(i for i in range(len(fn.insns)) if i not in dead)
         last = fn.insns[last_i]
-        if (last.mnem not in TERMINATORS and last.mnem != "INT3"
+        if (last.mnem not in TERMINATORS and (last.mnem != "INT3" or last.inline_trap)
                 and not self.never_returns(last)):
             t = fn.fallthrough[last_i] or fn.end
             self.stats["_fallthrough_exit"] += 1
@@ -2794,6 +3136,10 @@ class Translator(object):
         try:
             body = self._emit(fn, i, ins, m, nxt, live)
             body = visual_animation_read(ins.addr, body)
+            if ins.rep == "LOCK" or (m == "XCHG" and any("[" in o for o in ins.ops)):
+                # Atomic against every other locked instruction, also when a
+                # parallel stretch runs guest code beside the baton holder.
+                body = ["recomp_lock_acquire();"] + body + ["recomp_lock_release();"]
         except TranslateError as e:
             # An instruction this translator cannot model becomes a trap at its
             # own address rather than the end of the build. A listing routinely
@@ -2851,7 +3197,7 @@ class Translator(object):
                 L.append("c->eip = %s;" % hexlit(ins.addr))
                 if i in fn.seh_sites:
                     L.append("{ jmp_buf *b_ = recomp_seh_frame_enter(c); "
-                             "if (setjmp(*b_)) { recomp_seh_land(c); return; } }")
+                             "if (recomp_seh_setjmp(*b_)) { recomp_seh_land(c); return; } }")
                 else:
                     L.append("recomp_seh_frame_leave(c);")
             return L
@@ -2886,7 +3232,7 @@ class Translator(object):
             return L
 
         if m == "CMPXCHG":
-            # The guest is single-threaded, so LOCK needs no host atomic.
+            # LOCK is the recomp_lock_acquire bracket emit() puts around it.
             # Flags come from accumulator - destination on either path.
             size = operand_size(ops)
             dst, src = ops
@@ -2901,7 +3247,7 @@ class Translator(object):
             return L
 
         if m == "CMPXCHG8B":
-            # LOCK needs no host atomic under the cooperative guest scheduler.
+            # LOCK is the recomp_lock_acquire bracket emit() puts around it.
             # Capture the guest address before the failure path changes EDX:EAX.
             L.append("uint32_t ad_ = %s;" % addr_expr(ops[0]))
             L.append("uint64_t dst_ = rd64(ad_);")
@@ -2974,8 +3320,7 @@ class Translator(object):
             return ["x86_sahf(c);"]
         if m == "LAHF":
             # AH = SF:ZF:0:AF:0:PF:1:CF
-            return ["c->r[0] = (c->r[0] & 0xffff00ffu) | "
-                    "(((x86_get_eflags(c) & 0xd5u) | 0x02u) << 8);"]
+            return ["c->r[0] = (c->r[0] & 0xffff00ffu) | (x86_get_lahf(c) << 8);"]
         if m == "XLAT":
             return ["xlat(c);"]
         if m == "BSWAP":
@@ -3200,8 +3545,8 @@ class Translator(object):
                 if t in self.seh_helpers:
                     L.append("c->eip = %s;" % hexlit(ins.addr))
                     L.append("{ jmp_buf *b_ = recomp_seh_frame_adopt(c); "
-                             "if (b_) { if (setjmp(*b_)) { recomp_seh_land(c); return; } } }")
-                if t in self.noreturn_callees:
+                             "if (b_) { if (recomp_seh_setjmp(*b_)) { recomp_seh_land(c); return; } } }")
+                if self.never_returns(ins):
                     # The callee throws or exits; what follows is padding and
                     # tables, never code.  Reaching this line means it came
                     # back after all, which the runtime then reports by address.
@@ -3316,6 +3661,174 @@ class Translator(object):
                           put(dst, 2, sv(hi)), put(dst, 3, sv(hi + 1))])
             return L
 
+        # Packed float and double arithmetic and compares, lane by lane in the
+        # host's float and double: the same IEEE formats in the same rounding
+        # mode. Every source lane is read before a destination lane is written,
+        # since the destination is often the source too. The integer forms
+        # beside them (subtracts, 64-bit shifts, word inserts and extracts,
+        # sign masks) follow the same rule.
+        SSE_PACKED_MATH = {"ADDPS": "+", "SUBPS": "-", "MULPS": "*", "DIVPS": "/",
+                           "ADDPD": "+", "SUBPD": "-", "MULPD": "*", "DIVPD": "/"}
+        SSE_PACKED_FORMS = ("MINPS", "MAXPS", "MINPD", "MAXPD", "SQRTPS", "SQRTPD",
+                            "RSQRTPS", "RCPPS", "UNPCKLPS", "UNPCKHPS", "MOVHLPS", "MOVLHPS",
+                            "MOVMSKPS", "MOVMSKPD", "CVTDQ2PS", "CVTTPS2DQ", "CVTDQ2PD",
+                            "PSUBD", "PADDD", "PSUBQ", "PADDQ", "PSLLQ", "PSRLQ", "PSLLD",
+                            "PSRLD", "PSRAD", "PEXTRW", "PINSRW", "PMOVMSKB", "PMAXSW",
+                            "PMINSW")
+        sse_cmp = SSE_CMP_RE.match(m)
+        if (m in SSE_PACKED_MATH or m in SSE_PACKED_FORMS or sse_cmp) and not is_mmx_insn(m, ins.ops):
+            dst, src = ops[0], ops[1]
+
+            def lane(op, i):
+                if op.kind == "xmm":
+                    return "c->xmm[%d][%d]" % (op.reg, i)
+                return "rd32(%s + %du)" % (addr_expr(op), 4 * i)
+
+            def put(op, i, value):
+                return "c->xmm[%d][%d] = %s;" % (op.reg, i, value)
+
+            def f32(name, i):
+                return "recomp_lane_f32(%s%d_)" % (name, i)
+
+            def f64(name, i):
+                return "recomp_lanes_f64(%s%d_, %s%d_)" % (name, 2 * i, name, 2 * i + 1)
+
+            def put_f64(i, value):
+                return ("{ uint64_t q_ = recomp_f64_bits(%s); c->xmm[%d][%d] = (uint32_t)q_; "
+                        "c->xmm[%d][%d] = (uint32_t)(q_ >> 32); }"
+                        % (value, dst.reg, 2 * i, dst.reg, 2 * i + 1))
+
+            # A scalar compare or a memory source of a half-width form reads
+            # only what it uses: a 16-byte read could cross into an unmapped
+            # page the instruction never touches.
+            if sse_cmp and sse_cmp.group(2) in ("SS", "SD"):
+                src_lanes = 1 if sse_cmp.group(2) == "SS" else 2
+            elif m in ("CVTDQ2PD", "MOVHLPS", "MOVLHPS") or (
+                    m in ("PSLLQ", "PSRLQ", "PSLLD", "PSRLD", "PSRAD") and src.kind != "imm"):
+                src_lanes = 2
+            elif m == "PINSRW" or src.kind in ("imm", "reg"):
+                src_lanes = 0
+            else:
+                src_lanes = 4
+            if dst.kind == "xmm":
+                L.extend("uint32_t d%d_ = %s;" % (i, lane(dst, i)) for i in range(4))
+            L.extend("uint32_t s%d_ = %s;" % (i, lane(src, i)) for i in range(src_lanes))
+
+            if m in SSE_PACKED_MATH:
+                op = SSE_PACKED_MATH[m]
+                if m.endswith("PS"):
+                    L.extend(put(dst, i, "recomp_f32_lane(recomp_sse_nanf(%s %s %s, %s, %s))"
+                                 % (f32("d", i), op, f32("s", i), f32("d", i), f32("s", i)))
+                             for i in range(4))
+                else:
+                    L.extend(put_f64(i, "recomp_sse_nan(%s %s %s, %s, %s)"
+                                     % (f64("d", i), op, f64("s", i), f64("d", i), f64("s", i)))
+                             for i in range(2))
+            elif m in ("MINPS", "MAXPS", "MINPD", "MAXPD"):
+                # As MINSS: the second operand when either is a NaN or both are zero.
+                keep = "<" if m.startswith("MIN") else ">"
+                if m.endswith("PS"):
+                    L.extend(put(dst, i, "%s %s %s ? d%d_ : s%d_" % (f32("d", i), keep, f32("s", i), i, i))
+                             for i in range(4))
+                else:
+                    L.extend(put_f64(i, "%s %s %s ? %s : %s" % (f64("d", i), keep, f64("s", i),
+                                                                 f64("d", i), f64("s", i)))
+                             for i in range(2))
+            elif m in ("SQRTPS", "RSQRTPS", "RCPPS"):
+                fn_ = {"SQRTPS": "recomp_sse_sqrtf", "RSQRTPS": "recomp_sse_rsqrtf",
+                       "RCPPS": "recomp_sse_rcpf"}[m]
+                L.extend(put(dst, i, "recomp_f32_lane(%s(%s))" % (fn_, f32("s", i))) for i in range(4))
+            elif m == "SQRTPD":
+                L.extend(put_f64(i, "recomp_sse_sqrt(%s)" % f64("s", i)) for i in range(2))
+            elif sse_cmp:
+                pred, kind = sse_cmp.group(1), sse_cmp.group(2)
+                test = {"EQ": "a_ == b_", "LT": "a_ < b_", "LE": "a_ <= b_",
+                        "UNORD": "a_ != a_ || b_ != b_", "NEQ": "!(a_ == b_)",
+                        "NLT": "!(a_ < b_)", "NLE": "!(a_ <= b_)",
+                        "ORD": "a_ == a_ && b_ == b_"}[pred]
+                single = kind in ("PS", "SS")
+                count = {"PS": 4, "PD": 2, "SS": 1, "SD": 1}[kind]
+                for i in range(count):
+                    a_, b_ = (f32("d", i), f32("s", i)) if single else (f64("d", i), f64("s", i))
+                    mask = "(%s) ? 0xffffffffu : 0u" % test
+                    t = "float" if single else "double"
+                    if single:
+                        L.append("{ %s a_ = %s, b_ = %s; %s }" % (t, a_, b_, put(dst, i, mask)))
+                    else:
+                        L.append("{ %s a_ = %s, b_ = %s; uint32_t m_ = %s; %s %s }"
+                                 % (t, a_, b_, mask, put(dst, 2 * i, "m_"), put(dst, 2 * i + 1, "m_")))
+            elif m == "UNPCKLPS":   # d0 s0 d1 s1
+                L.extend([put(dst, 0, "d0_"), put(dst, 1, "s0_"), put(dst, 2, "d1_"), put(dst, 3, "s1_")])
+            elif m == "UNPCKHPS":   # d2 s2 d3 s3
+                L.extend([put(dst, 0, "d2_"), put(dst, 1, "s2_"), put(dst, 2, "d3_"), put(dst, 3, "s3_")])
+            elif m == "MOVHLPS":    # the source's high half into the low half
+                L.extend([put(dst, 0, "c->xmm[%d][2]" % src.reg), put(dst, 1, "c->xmm[%d][3]" % src.reg)])
+            elif m == "MOVLHPS":    # the source's low half into the high half
+                L.extend([put(dst, 2, "s0_"), put(dst, 3, "s1_")])
+            elif m in ("MOVMSKPS", "MOVMSKPD"):
+                bits = ["(s%d_ >> 31)" % i for i in range(4)] if m == "MOVMSKPS" else \
+                    ["(s1_ >> 31)", "(s3_ >> 31)"]
+                L.append(write_op(dst, 32, " | ".join("(%s << %d)" % (b, i) for i, b in enumerate(bits))))
+            elif m == "PMOVMSKB":
+                L.append(write_op(dst, 32, " | ".join(
+                    "(((s%d_ >> %d) & 1u) << %d)" % (i // 4, 8 * (i % 4) + 7, i) for i in range(16))))
+            elif m == "CVTDQ2PS":
+                L.extend(put(dst, i, "recomp_f32_lane((float)(int32_t)s%d_)" % i) for i in range(4))
+            elif m == "CVTTPS2DQ":
+                L.extend(put(dst, i, "recomp_sse_cvtt_i32(%s)" % f32("s", i)) for i in range(4))
+            elif m == "CVTDQ2PD":
+                L.extend(put_f64(i, "(double)(int32_t)s%d_" % i) for i in range(2))
+            elif m in ("PSUBD", "PADDD"):
+                op = "-" if m == "PSUBD" else "+"
+                L.extend(put(dst, i, "d%d_ %s s%d_" % (i, op, i)) for i in range(4))
+            elif m in ("PSUBQ", "PADDQ"):
+                op = "-" if m == "PSUBQ" else "+"
+                for i in range(2):
+                    L.append("{ uint64_t q_ = ((uint64_t)d%d_ | ((uint64_t)d%d_ << 32)) %s "
+                             "((uint64_t)s%d_ | ((uint64_t)s%d_ << 32)); %s %s }"
+                             % (2 * i, 2 * i + 1, op, 2 * i, 2 * i + 1,
+                                put(dst, 2 * i, "(uint32_t)q_"), put(dst, 2 * i + 1, "(uint32_t)(q_ >> 32)")))
+            elif m in ("PSLLQ", "PSRLQ", "PSLLD", "PSRLD", "PSRAD"):
+                # The count is an immediate or the low quadword of the source;
+                # past the lane width a logical shift gives zero and an
+                # arithmetic one fills with the sign.
+                count = hexlit(src.imm) if src.kind == "imm" else \
+                    "((s1_ ? 0xffffffffu : s0_))"
+                L.append("uint32_t n_ = %s;" % count)
+                if m in ("PSLLQ", "PSRLQ"):
+                    sh = "<<" if m == "PSLLQ" else ">>"
+                    for i in range(2):
+                        L.append("{ uint64_t q_ = (uint64_t)d%d_ | ((uint64_t)d%d_ << 32); "
+                                 "q_ = n_ > 63 ? 0 : q_ %s n_; %s %s }"
+                                 % (2 * i, 2 * i + 1, sh, put(dst, 2 * i, "(uint32_t)q_"),
+                                    put(dst, 2 * i + 1, "(uint32_t)(q_ >> 32)")))
+                elif m == "PSRAD":
+                    L.extend(put(dst, i, "(uint32_t)((int32_t)d%d_ >> (n_ > 31 ? 31 : n_))" % i)
+                             for i in range(4))
+                else:
+                    sh = "<<" if m == "PSLLD" else ">>"
+                    L.extend(put(dst, i, "n_ > 31 ? 0u : d%d_ %s n_" % (i, sh)) for i in range(4))
+            elif m == "PEXTRW":
+                sel = parse_imm(ins.ops[2]) & 7
+                L.append(write_op(dst, 32, "(s%d_ >> %d) & 0xffffu" % (sel // 2, 16 * (sel % 2))))
+            elif m == "PINSRW":
+                sel = parse_imm(ins.ops[2]) & 7
+                word = read_op(src, 16) if src.kind != "reg" else "(%s & 0xffffu)" % read_op(src, 32)
+                shift = 16 * (sel % 2)
+                L.append(put(dst, sel // 2, "(d%d_ & ~(0xffffu << %d)) | ((uint32_t)(%s) << %d)"
+                             % (sel // 2, shift, word, shift)))
+            elif m in ("PMAXSW", "PMINSW"):
+                keep = ">" if m == "PMAXSW" else "<"
+                for i in range(4):
+                    parts = []
+                    for h in (0, 16):
+                        a_ = "(int16_t)(d%d_ >> %d)" % (i, h)
+                        b_ = "(int16_t)(s%d_ >> %d)" % (i, h)
+                        parts.append("((uint32_t)(uint16_t)(%s %s %s ? %s : %s) << %d)"
+                                     % (a_, keep, b_, a_, b_, h))
+                    L.append(put(dst, i, " | ".join(parts)))
+            return L
+
         # Scalar double and single forms. The host's double and float are the
         # same IEEE formats in the same rounding mode, and scalar SSE leaves
         # the lanes above its result alone, which is why nothing here clears
@@ -3325,7 +3838,7 @@ class Translator(object):
         SSE_SCALAR_FORMS = ("MOVSD", "MOVSS", "SQRTSD", "SQRTSS", "MINSD", "MAXSD",
                             "MINSS", "MAXSS", "CVTSI2SD", "CVTSI2SS", "CVTTSD2SI",
                             "CVTTSS2SI", "CVTSD2SS", "CVTSS2SD", "COMISD", "UCOMISD",
-                            "COMISS", "UCOMISS")
+                            "COMISS", "UCOMISS", "RSQRTSS", "RCPSS", "CVTSD2SI", "CVTSS2SI")
         # Only MOVSD and MOVSS are shared with another instruction; the rest
         # of these mnemonics are SSE whatever their operands are, and a
         # conversion's source or destination is often memory or a register.
@@ -3335,7 +3848,7 @@ class Translator(object):
             dst, src = ops[0], ops[1]
             # Which host type this form works in. The conversions name both,
             # so they spell their own operands out instead.
-            single = m.endswith("SS") and m not in ("CVTSD2SS",)
+            single = (m.endswith("SS") and m != "CVTSD2SS") or m in ("CVTTSS2SI", "CVTSS2SI")
 
             def scalar(op, as_single):
                 if op.kind == "xmm":
@@ -3350,8 +3863,14 @@ class Translator(object):
                     % (addr_expr(op), value)
 
             if m in SSE_SCALAR_MATH:
-                L.append(store_scalar(dst, "%s %s %s" % (scalar(dst, single), SSE_SCALAR_MATH[m],
-                                                         scalar(src, single)), single))
+                # Operands first: a memory source is read once, and the NaN
+                # rule needs both of them beside the result.
+                t = "float" if single else "double"
+                L.append("{ %s a_ = %s, b_ = %s; %s }"
+                         % (t, scalar(dst, single), scalar(src, single),
+                            store_scalar(dst, "%s(a_ %s b_, a_, b_)"
+                                         % ("recomp_sse_nanf" if single else "recomp_sse_nan",
+                                            SSE_SCALAR_MATH[m]), single)))
             elif m in ("SQRTSD", "SQRTSS"):
                 L.append(store_scalar(dst, "%s(%s)" % ("recomp_sse_sqrtf" if single
                                                        else "recomp_sse_sqrt",
@@ -3363,14 +3882,20 @@ class Translator(object):
                 keep = "<" if m in ("MINSD", "MINSS") else ">"
                 L.append("{ %s a_ = %s, b_ = %s; %s }"
                          % (t, scalar(dst, single), scalar(src, single),
-                            store_scalar(dst, "b_ %s a_ ? a_ : b_" % keep, single)))
+                            store_scalar(dst, "a_ %s b_ ? a_ : b_" % keep, single)))
             elif m in ("COMISD", "UCOMISD", "COMISS", "UCOMISS"):
                 L.append("recomp_comis(c, %s, %s);" % (scalar(dst, single), scalar(src, single)))
             elif m in ("CVTSI2SD", "CVTSI2SS"):
                 L.append(store_scalar(dst, "(%s)(int32_t)%s" % ("float" if single else "double",
                                                                 read_op(src, 32)), single))
             elif m in ("CVTTSD2SI", "CVTTSS2SI"):
-                L.append(write_op(dst, 32, "(uint32_t)(int32_t)%s" % scalar(src, single)))
+                L.append(write_op(dst, 32, "recomp_sse_cvtt_i32(%s)" % scalar(src, single)))
+            elif m in ("CVTSD2SI", "CVTSS2SI"):
+                L.append(write_op(dst, 32, "recomp_sse_cvt_i32(%s)" % scalar(src, single)))
+            elif m in ("RSQRTSS", "RCPSS"):
+                L.append(store_scalar(dst, "%s(%s)" % ("recomp_sse_rsqrtf" if m == "RSQRTSS"
+                                                       else "recomp_sse_rcpf",
+                                                       scalar(src, True)), True))
             elif m == "CVTSD2SS":
                 L.append(store_scalar(dst, "(float)%s" % scalar(src, False), True))
             elif m == "CVTSS2SD":
@@ -3384,7 +3909,9 @@ class Translator(object):
                              for i in range(1 if single else 2, 4))
             return L
 
-        if m in ("MOVUPS", "MOVAPS", "MOVDQU", "MOVDQA", "MOVQ", "MOVD", "PSHUFD"):
+        if m in ("MOVUPS", "MOVAPS", "MOVDQU", "MOVDQA", "MOVQ", "MOVD", "PSHUFD",
+                 # Non-temporal stores: the same store without the cache hint.
+                 "MOVNTPS", "MOVNTPD", "MOVNTDQ"):
             def lane(op, i):
                 if op.kind == "xmm":
                     return "c->xmm[%d][%d]" % (op.reg, i)
@@ -3431,7 +3958,8 @@ class Translator(object):
         if m == "RDTSC":
             return ["recomp_rdtsc(c);"]
         if m == "CPUID":
-            return ["recomp_cpuid(c);"]
+            # Where it ran: the runtime answers by module ([game] sse_modules).
+            return ["c->eip = 0x%xu; recomp_cpuid(c);" % ins.addr]
         if m == "CLI":
             return ["recomp_cli(c);"]
         if m == "STI":
@@ -3946,6 +4474,33 @@ def dispatch_outside(body, known):
             return "recomp_jump(c, 0x%08xu); return;" % target
         out.append(WITHDRAWN_JUMP_RE.sub(jump, WITHDRAWN_CALL_RE.sub(call, line)))
     return out
+
+
+def module_function_closure(seeds, bodies, extra, jumptables):
+    """Carry requested entries and the owners of all their decoded switch cases.
+
+    A switch may land in an alternate entry owned by another recovered function.
+    Filtering that owner before the table gate creates a false coverage failure.
+    Unknown targets remain absent so the existing strict gate still reports them.
+    """
+    def owner(target):
+        if target in bodies:
+            return target
+        home = extra.get(target)
+        return home.addr if home is not None and home.addr in bodies else None
+
+    carried = {home for target in seeds if (home := owner(target)) is not None}
+    tables = {}
+    for (home, _at), targets in jumptables.items():
+        tables.setdefault(home, set()).update(targets)
+    pending = list(carried)
+    while pending:
+        for target in tables.get(pending.pop(), ()):
+            home = owner(target)
+            if home is not None and home not in carried:
+                carried.add(home)
+                pending.append(home)
+    return carried
 
 
 def retarget_withdrawn(body, pruned):
@@ -4547,7 +5102,12 @@ def main():
             lo_index, hi_index = bisect_right(candidate_starts, t), bisect_right(candidate_starts, bounds[1])
             boundaries = {a for a in candidate_starts[lo_index:hi_index]
                           if a not in owned and a not in finally_owners}
-        insns = image.recover(t, recovery_stops, bounds=bounds, boundaries=boundaries)
+        # An explicitly named function may contain intentional debug breaks.
+        # Keep those instructions and their continuations; speculative recovery
+        # retains the padding refusal that prevents guessing adjacent functions.
+        inline_traps = protected and why == "config"
+        insns = image.recover(t, recovery_stops, bounds=bounds, boundaries=boundaries,
+                              allow_inline_traps=inline_traps)
         if not insns:
             return False
         name = ("FUN_%08x" if why == "config" else "recovered_%08x") % t
@@ -4601,7 +5161,7 @@ def main():
                         and o.addr not in relocated and o.addr not in pointer_callees)
 
             retry = image.recover(t, recovery_stops, bounds=bounds,
-                                  may_pass=worthless_claim)
+                                  may_pass=worthless_claim, allow_inline_traps=inline_traps)
             if retry:
                 candidate = Function(t, name, retry[-1].addr + 1 - t, retry)
                 candidate.measure(image)
@@ -4945,6 +5505,10 @@ def main():
                 if resolve(t, listed, why="initterm"):
                     changed = True
                     initterm_found[0] += 1
+            # EH4 filters and handlers, likewise named only by their scope
+            # tables. A landing the runtime dispatches to must be translated.
+            for t in sorted(image.eh4_scope_targets(parsed)):
+                changed |= resolve(t, listed, why="seh")
             # Addresses inside a decoded jump table are table storage, not
             # code: 0x4422c0 is 16-aligned and follows a RET, so it passes
             # every static signal there is.
@@ -5551,9 +6115,10 @@ def main():
         # image's own table answers; dispatch_outside() turns those literal
         # transfers into recomp_call and recomp_jump below.
         seeds = {int(a, 16) for a in args.only} if args.only else set(discovered)
-        ok = [fn for fn in ok if fn.addr in seeds]
-        bodies = {a: b for a, b in bodies.items() if a in seeds}
-        extra = {t: f for t, f in extra.items() if f.addr in seeds}
+        carried = module_function_closure(seeds, bodies, extra, tr.jumptables)
+        ok = [fn for fn in ok if fn.addr in carried]
+        bodies = {a: b for a, b in bodies.items() if a in carried}
+        extra = {t: f for t, f in extra.items() if f.addr in carried}
     entry_names = sorted(set([fn.addr for fn in ok])
                          | set(t for t, f in extra.items() if f.addr in bodies))
     if args.as_module:
@@ -5589,6 +6154,10 @@ def main():
               % (at, fn_addr, len(missing), total,
                  " ".join("%08x" % m for m in missing[:6])), file=sys.stderr)
     if (table_gaps or undecoded) and not args.allow_table_gaps:
+        # A missing table entry can be owned by a function whose emission
+        # failed. Show that underlying error before the aggregate table gate.
+        for a, why in failures[:40]:
+            print("  fn_%08x failed: %s" % (a, why[:160]), file=sys.stderr)
         raise TranslateError(
             "%d jump tables have entries that dispatch nowhere (%d slots in "
             "total) and %d table sites decoded nothing; pass "
@@ -5608,8 +6177,11 @@ def main():
         if body and body[0].startswith("static void body_"):
             continue                      # multi-entry form, dispatched below
         lines = [l for l in body[1:] if l.strip()]
-        # Host-only ownership bookkeeping does not execute a guest instruction
-        # or modify its CPU. The first guest operation must still reach ADDR.
+        # Host-only setup (the arena base, ownership bookkeeping) does not
+        # execute a guest instruction or modify its CPU. The first guest
+        # operation must still reach ADDR.
+        if lines and lines[0].strip() == ARENA_LOCAL:
+            lines = lines[1:]
         if lines and lines[0].strip() == "uint64_t seh_mark_ = recomp_seh_frame_mark(c);":
             lines = lines[1:]
         if not lines:
@@ -5733,6 +6305,7 @@ def main():
         with open(path, "w") as fh:
             fh.write("/* generated by tools/recomp/translate.py -- do not edit */\n")
             fh.write('#include "funcs.h"\n\n')
+            fh.write(CHUNK_MEMORY_PROLOGUE)
             for fn in group:
                 alt = sorted(entries_by_fn.get(fn.addr, ()))
                 # The range is where the instructions lie, not a code size: a

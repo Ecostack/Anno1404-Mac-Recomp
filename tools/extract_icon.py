@@ -5,13 +5,15 @@
 
 Reads the first RT_GROUP_ICON resource and its RT_ICON frames, picks the
 largest frame, and writes the PNG sizes iPadOS reads from CFBundleIconFiles
-(Icon-<points>@2x.png). The game's own art is the icon, scaled up; no icon
-is invented."""
+(Icon-<points>@2x.png), or a macOS .icns with --icns. The game's own art is
+the icon, scaled up; no icon is invented."""
 
 import argparse
 from pathlib import Path
 import struct
+import subprocess
 import sys
+import tempfile
 
 import pefile
 from PIL import Image
@@ -19,6 +21,10 @@ import io
 
 # (base name, pixels): the @2x files iPadOS looks up for the names in the plist.
 IOS_ICONS = (("Icon-29", 58), ("Icon-40", 80), ("Icon-60", 120), ("Icon-76", 152), ("Icon-83.5", 167))
+# The file names iconutil requires, each at its point size and at twice that.
+MAC_POINTS = (16, 32, 128, 256, 512)
+# Mac icons sit inside a margin of the canvas, or they look oversized in the Dock.
+MAC_ART_SHARE = 0.824
 
 
 class MissingIconError(ValueError):
@@ -66,8 +72,8 @@ def largest_frame(ico):
     return image.convert("RGBA")
 
 
-def write_icons(exe_path, dest, sizes=IOS_ICONS):
-    """Write every icon file into `dest`; returns the paths written."""
+def exe_frame(exe_path):
+    """The largest frame of the executable's icon, or of the .ico beside it."""
     try:
         icon = ico_bytes(exe_path)
     except MissingIconError:
@@ -79,7 +85,12 @@ def write_icons(exe_path, dest, sizes=IOS_ICONS):
         if len(matches) != 1:
             raise
         icon = matches[0].read_bytes()
-    frame = largest_frame(icon)
+    return largest_frame(icon)
+
+
+def write_icons(exe_path, dest, sizes=IOS_ICONS):
+    """Write every icon file into `dest`; returns the paths written."""
+    frame = exe_frame(exe_path)
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     written = []
@@ -98,11 +109,37 @@ def write_icons(exe_path, dest, sizes=IOS_ICONS):
     return written
 
 
+def mac_tile(frame, px):
+    """The art centred in the macOS margin on a transparent px by px canvas."""
+    art = round(px * MAC_ART_SHARE)
+    scaled = frame.resize((art, art), Image.LANCZOS)
+    tile = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    tile.paste(scaled, ((px - art) // 2, (px - art) // 2))
+    return tile
+
+
+def write_icns(exe_path, dest):
+    """Write the executable's icon as a macOS .icns file at `dest`."""
+    frame = exe_frame(exe_path)
+    with tempfile.TemporaryDirectory() as temp:
+        iconset = Path(temp) / "App.iconset"
+        iconset.mkdir()
+        for points in MAC_POINTS:
+            mac_tile(frame, points).save(iconset / ("icon_%dx%d.png" % (points, points)))
+            mac_tile(frame, points * 2).save(iconset / ("icon_%dx%d@2x.png" % (points, points)))
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(dest)], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--dest", type=Path, required=True)
+    parser.add_argument("--icns", action="store_true", help="write --dest as a macOS .icns file")
     args = parser.parse_args()
+    if args.icns:
+        write_icns(args.exe, args.dest)
+        print("icon: %s from %s" % (args.dest, args.exe))
+        return
     paths = write_icons(args.exe, args.dest)
     print("icon: %d files from %s into %s" % (len(paths), args.exe, args.dest))
 

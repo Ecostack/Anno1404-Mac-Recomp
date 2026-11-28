@@ -1,6 +1,7 @@
 // boot.cpp - see boot.h. Extracted verbatim in behaviour from the headless
 // host, which was the first program to need every part of it.
 #include "boot.h"
+#include "game_config.h"
 #include "../runtime/discovery.h"
 #include "../runtime/layout.h"
 #include "page_overlay.h"
@@ -22,7 +23,12 @@
 #include <string.h>
 
 #include <atomic>
+#include <string>
 #include <vector>
+
+// Parallel stretches, kernel32.cpp.
+bool sched_detach();
+void sched_attach();
 
 namespace {
 
@@ -393,6 +399,42 @@ void sig_write_u32(uint32_t v) {
     sig_write(&buf[i + 1]);
 }
 
+// Parallel stretches: guest functions that run without the baton on their
+// worker thread (see sched_detach in kernel32.cpp). Listed by the game's
+// parallel_entries or RECOMP_PARALLEL_ENTRIES, hex and comma separated.
+void parallel_entry(X86 *c, uint32_t index) {
+    const bool detached = sched_detach();
+    recomp_base_ptrs[index](c);
+    if (detached)
+        sched_attach();
+}
+void install_parallel_entries() {
+    std::string list;
+#ifdef RECOMP_PARALLEL_ENTRIES
+    list = RECOMP_PARALLEL_ENTRIES;
+#endif
+    if (const char *v = recomp_env("PARALLEL_ENTRIES"))
+        list = v;
+    for (size_t pos = 0; pos < list.size();) {
+        size_t end = list.find(',', pos);
+        if (end == std::string::npos)
+            end = list.size();
+        const std::string item = list.substr(pos, end - pos);
+        pos = end + 1;
+        if (item.empty())
+            continue;
+        const uint32_t addr = (uint32_t)strtoul(item.c_str(), nullptr, 16);
+        const int32_t index = recomp_index_of(addr);
+        if (index < 0) {
+            LOGW("parallel entry %08x is not a translated entry point", addr);
+            continue;
+        }
+        __atomic_store_n(&recomp_hook_ptrs[index], (RecompHookFn)parallel_entry, __ATOMIC_RELEASE);
+        __atomic_store_n(&recomp_hooked[index], (uint8_t)1, __ATOMIC_RELEASE);
+        LOGW("parallel entry %08x runs without the guest baton", addr);
+    }
+}
+
 void fault_handler(const char *name) {
     // guest_current_context() reads only thread-local state and a vector that
     // is never resized while guest code runs, so it is safe to ask here.
@@ -497,6 +539,9 @@ bool boot_load(const BootOptions &opts) {
     // nothing.
     if (g_opt.idle_wait)
         host_set_idle_waiter(g_opt.idle_wait);
+    if (g_opt.idle_wake)
+        host_set_idle_wake(g_opt.idle_wake);
+    install_parallel_entries();
     host_set_window_shown_callback(boot_window_shown);
 
     loader_init_context(loader_context());

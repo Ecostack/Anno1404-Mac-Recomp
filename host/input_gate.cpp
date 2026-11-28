@@ -155,6 +155,7 @@ int g_saved_cursor_right = 0, g_installed_cursor_right = 0;
 // Compute a damped delta toward the mapped guest pointer target. Resolve guest state
 // on every delivery so asynchronous input service and layout changes cannot reuse stale coordinates.
 bool pointer_correction(const HitResult &hit, int32_t *dx, int32_t *dy, bool delivery = true) {
+#if defined(RECOMP_HOOK_MOUSE_DEVICE_PTR) && defined(RECOMP_HOOK_MOUSE_VTABLE)
     // 00526dd2 is MOV ECX,0xd0595c (B9 immediate), NOT MOV ECX,[...].
     // Resolve a fresh snapshot each delivery; neither the context pointer nor
     // the coordinate values survive into the next delivery.
@@ -303,6 +304,14 @@ bool pointer_correction(const HitResult &hit, int32_t *dx, int32_t *dy, bool del
     *dx = want_x;
     *dy = want_y;
     return true;
+#else
+    // Relative input remains available without an identified guest cursor.
+    (void)hit;
+    (void)dx;
+    (void)dy;
+    (void)delivery;
+    return false;
+#endif
 }
 
 // Adopt the latest published layout/resize snapshot on the input side. Rescale the
@@ -483,8 +492,12 @@ HostGuestPointer host_guest_pointer_resolve(const uint8_t *arena, uint32_t size,
     // boot mode, or Classic falls back to position differencing for the run.
     // 0052cbe0 installs this vtable. This is a structural startup guard, not
     // a correctness gate on input attachment or the game's current state.
+#if defined(RECOMP_HOOK_MOUSE_VTABLE)
     if (p.vtable != RECOMP_HOOK_MOUSE_VTABLE)
         return fail(HostGuestPointer::VtableMismatch);
+#else
+    return fail(HostGuestPointer::VtableMismatch);
+#endif
     if (!(p.left >= 0 && p.top >= 0 && p.right > p.left && p.bottom > p.top && p.right < 4096 &&
           p.bottom < 4096))
         return fail(HostGuestPointer::BoundsInvalid);
@@ -725,9 +738,11 @@ void host_gate_release_all() {
 }
 
 void host_gate_reset() {
+#if defined(RECOMP_HOOK_MOUSE_DEVICE_RIGHT)
     if (g_installed_cursor_right && g_mem && gm_valid(RECOMP_HOOK_MOUSE_DEVICE_RIGHT, 4) &&
         int32_t(rd32(RECOMP_HOOK_MOUSE_DEVICE_RIGHT)) == g_installed_cursor_right)
         wr32(RECOMP_HOOK_MOUSE_DEVICE_RIGHT, g_saved_cursor_right);
+#endif
     g_saved_cursor_right = g_installed_cursor_right = 0;
     memset(g_guest_key, 0, sizeof g_guest_key);
     memset(g_phys_mod, 0, sizeof g_phys_mod);
@@ -952,6 +967,8 @@ extern "C" void host_input_pointer_correction(int32_t *dx, int32_t *dy) {
     // Only extend a recognized full-surface bound, never a game's modal clamp.
     auto &saved_right = g_saved_cursor_right;
     auto &installed_right = g_installed_cursor_right;
+#if defined(RECOMP_HOOK_MOUSE_DEVICE_PTR) && defined(RECOMP_HOOK_MOUSE_VTABLE) &&                  \
+    defined(RECOMP_HOOK_MOUSE_DEVICE_RIGHT)
     if (g_mem && gm_valid(RECOMP_HOOK_MOUSE_DEVICE_PTR, 0x48) &&
         rd32(RECOMP_HOOK_MOUSE_DEVICE_PTR) == RECOMP_HOOK_MOUSE_VTABLE) {
         int right = int32_t(rd32(RECOMP_HOOK_MOUSE_DEVICE_RIGHT));
@@ -970,6 +987,7 @@ extern "C" void host_input_pointer_correction(int32_t *dx, int32_t *dy) {
             saved_right = installed_right = 0;
         }
     }
+#endif
     if (!g_pointer_target_valid)
         return;
     const auto hit = host_gate_hit_test(nullptr, g_target_window_x, g_target_window_y);
@@ -999,6 +1017,7 @@ bool host_gate_pointer_place(int32_t x, int32_t y) {
         g_pointer_target_valid = false;
         return true;
     }
+#if defined(RECOMP_HOOK_MOUSE_DEVICE_PTR) && defined(RECOMP_HOOK_MOUSE_VTABLE)
     const auto p = host_guest_pointer_resolve(g_mem, GUEST_SIZE, RECOMP_HOOK_MOUSE_DEVICE_PTR);
     if (p.failure != HostGuestPointer::None)
         return false;
@@ -1051,6 +1070,9 @@ bool host_gate_pointer_place(int32_t x, int32_t y) {
     g_loop_expect_y = int32_t(ty);
     g_pointer_target_valid = false;
     return true;
+#else
+    return false;
+#endif
 }
 
 void host_gate_pointer_tick() {

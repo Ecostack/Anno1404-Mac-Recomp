@@ -2,6 +2,572 @@
 
 ## Unreleased
 
+- Listings without Ghidra: `tools/recomp/listings.py` writes Ghidra-format
+  listings from a function table (entries and instruction ranges, no program
+  bytes) and the player's own executable. Anno 1404 and Venice ship tables for
+  their executables and `granny2.dll`; their listings come out byte-identical to
+  Ghidra 12.1.4's, and `tools/setup.py` uses them in place of Ghidra.
+
+- Anno 1404: add a GOG installer/installation-to-Mac conversion command for the
+  base game and Venice. Originals, analysis, builds and releases stay in an
+  explicit work directory outside the source checkout; supported executable
+  and auxiliary-module hashes are checked before compilation.
+
+- Metal: resizing the window keeps what render targets hold. Anno's fog of war
+  came back over explored land, because the game only ever adds to that target.
+
+- Miles sounds play at their own rate. A pitch change stayed on the shared
+  channel, so a later voice on that channel could play slow and deep.
+
+- D3DX reads PNG as well as DDS, and IDirect3DDevice9::UpdateTexture copies its
+  texture. Anno's islands were missing from the minimap: each one is a PNG the
+  game could not load.
+
+- An installed desktop app starts with the stats overlay off; F11 still shows it.
+
+- Metal: a depth-only pass renders at its depth buffer's scale. With render
+  targets scaled to the window, shadows slid away from their objects.
+
+- display_modes in game.toml lists the resolutions Direct3D 9 offers a game.
+  Without it a game sees only the current mode, as before.
+
+- Moving a window to a display with a slower refresh no longer stops the game.
+  The vsync wait kept its frame number from the old rate, which put the next
+  frame days away.
+
+- macOS apps take their icon from the game's executable at build time. The art
+  stays in the player's copy of the game and is not tracked.
+
+- profile_name in game.toml lets games share one user data folder. Venice uses
+  the base game's, so an installed pair keeps its saves under one Documents.
+
+- [profile.seed] in game.toml lists files and directories a new profile starts
+  with. Anno 1404 stopped with "Failed to initialize DirectX!" on its default
+  settings, so both games seed Direct3D 9 and start from a packaged app.
+
+- Miles 7 games have sound. AIL_open_digital_driver opens a driver instead of
+  refusing, speaker configuration returns the table Miles returns, streams read
+  through a game's file callbacks and answer through a sample handle, and
+  samples and streams may be IMA ADPCM. Positional voices are mixed to stereo
+  by distance and listener orientation. The three Bink entries a Miles game
+  calls are present.
+
+- host_audio_set_pan and host_audio_set_frequency no longer mark a playing
+  channel stopped when given the value it already has. A game setting pan every
+  update saw its sound end and restarted it. Pan is now a gain on the live
+  voice, so changing it does not rebuild the sound.
+
+- guest_size can reach 0xf0000000. The heap runs on around auxiliary modules
+  instead of stopping at the lowest, and pseudo modules and cryptography handles
+  moved above the arena so they cannot be mistaken for pointers. Memory-status
+  calls report the larger arena.
+
+- RECOMP_HEAP_TOP_DOWN serves allocations from the highest addresses, and
+  RECOMP_HEAP_FLOOR keeps their order but starts them at a given address, to
+  find code that mishandles pointers above 2 GB.
+
+- Add a RECOMP_PGO configure option: "generate" instruments the build and a
+  profile path uses it. Not usable on the Anno 1404 translation yet: one chunk
+  was still compiling after nearly five hours with instrumentation.
+
+- The Direct3D queue publishes every 32 calls instead of on each one, and its
+  shared counters no longer share a cache line. No gain has been measured.
+
+- RECOMP_HEAP_STATS reports how full the guest heap is every 600 presents.
+
+- Source patches apply when the build directory is inside a git work tree. There
+  git apply skipped them and reported success, so a build in a clone left vkd3d
+  unpatched and effects failed to compile. A patch that does not land now stops
+  the build.
+
+- Add games/anno1404 and games/anno1404-venice, and let setup.py pin a Ghidra
+  release, run full analysis and export auxiliary modules. A real game under
+  games/ builds in its own directory, so two of them do not share a build tree.
+
+- Add [imports.stubs]: a game can name the exports of a DLL it must load but
+  does not need, with their stack argument counts. Each returns 0 with the stack
+  balanced, a constructor returns its object, and LoadLibrary serves the DLL.
+  Anno 1404 Venice loads its multiplayer DLL at startup and quits without it.
+
+- Function recovery accepts an address a relocation names straight after a RET,
+  at any alignment. Venice packs allocator callbacks that way, starting with a
+  load, and the other start signals rejected them.
+
+- Add CryptGenRandom, GetComputerNameW and PathRemoveExtensionW.
+
+- Add [game] d3d9_deferred (RECOMP_D3D9_DEFERRED overrides, default off): a
+  device thread runs Direct3D 9 and D3DX calls that need no answer, in order,
+  and any other Direct3D call waits for it first. A queued call cannot report
+  an error, so it suits games that do not probe with invalid arguments. Over a
+  fixed zoomed-out view of 4000 draws in Anno 1404 it went from 53 to 64 fps,
+  and 22 quicksave and quickload cycles ran clean.
+
+- With threads in parallel an import asks whether anyone is queued for the
+  baton before it reads a thread-local, which is the usual answer on the main
+  thread. Too small to measure on its own in Anno 1404.
+
+- Calls into auxiliary modules go through a small cache instead of a binary
+  search each, and a module that takes no turns skips the bookkeeping for them.
+  The search was 7% of a Granny skinning worker, and in a dense city view the
+  main thread waits on those workers: Anno 1404's frame rate there went from
+  47.5 to 49.1 fps.
+
+- Effect End restores from a log of what the effect changed instead of scanning
+  about 1100 flags, a pass keeps its constant tables instead of hashing for
+  them on each bind, and each import stops looking itself up in the pure-shim
+  tree. Measured together these are about 1%, within run-to-run noise.
+
+- D3DX effects copy only the parameters written since a shader was last bound.
+  In Anno 1404 93% of the constants bound were unchanged. Anyone else writing
+  the float registers bumps a generation on the pipeline, which makes the next
+  bind a full one.
+
+- Direct3D 9 draws reach a resource's mirror through a pointer on the object
+  and skip textures with nothing to upload, and the shaders' highest constant
+  registers are kept on the pipeline, where they were looked up behind a lock
+  twice per draw.
+
+- LAHF is translated through an inline x86_get_lahf, which reads only its
+  five flags, and recomp_comis is always inlined: MSVC tests every float
+  compare with UCOMISS, LAHF, TEST AH, and the two calls each time were about
+  4% of Anno 1404's main thread zoomed out over a city. The scheduler's
+  per-thread fields share one __thread block, so an import reaches them with
+  one _tlv_get_addr call instead of several.
+
+- [translator] Generated bodies take their context as `X86 *restrict c`.
+  A guest store is a byte store through the arena, which may alias anything,
+  so every store made the compiler reload every register it had read from
+  the context. Contexts are host memory and every runtime routine that reads
+  one is passed c, so the promise holds.
+
+- Direct3D 9 honours a Present's sync interval, adaptively: a present that
+  would land in the same refresh as the one before waits, in the scheduler,
+  a quarter period into the next; a late one goes at once. Anno 1404 asks for
+  vsync and rendered its menu at about 170 fps on a 120 Hz display, so each
+  refresh showed the next frame or skipped one and the background shook; now
+  every refresh shows the next frame. RECOMP_D3D9_VSYNC=0 presents at once.
+
+- Three per-call costs on the main thread: the SEH hooks check their cached
+  state against the thread's TSD base (one register read on arm64 Darwin)
+  rather than calling pthread_self; an effect's Begin reuses the pipeline copy
+  it saves for End instead of allocating a new one; and an import no longer
+  copies its name to the stack, reading it by index again after the shim.
+
+- With threads in parallel a thread created suspended stays suspended until
+  ResumeThread: it used to start as soon as it could take the baton, and its
+  suspend count was set only after the host thread already existed. The CRT
+  creates every thread suspended and resumes it once its per-thread data is in
+  place. runtime_tests now pass in parallel mode: exit-code polls fall back to
+  a wall-clock wait, and the cooperative scheduler's own contracts are skipped.
+
+- The host D3D9 command batch grows its byte buffer without zero-filling it,
+  and D3DX effect constants copy full float4 registers with a fixed 16-byte
+  copy; both had shown up as memset/memmove on the main thread in busy scenes.
+
+- [game] sse_modules: auxiliary modules CPUID reports FXSR and SSE to (the
+  translation now sets EIP to the CPUID itself). Granny then skins on its SSE
+  path, which keeps no shared scratch, so its workers stop taking turns in the
+  module. Anno 1404's big-city camera flight went from about 36 to 64 fps.
+
+- Critical sections are taken and released with a compare-and-swap of their
+  owner word; g_sched_m is taken only to block, or to wake a blocked waiter.
+  Every Enter and Leave used to queue on that one scheduler mutex.
+
+- Guest threads ask for the performance cores (QOS_CLASS_USER_INTERACTIVE) as
+  the main and render threads already did; at the default class macOS could
+  run a worker the main loop waits on every frame on an efficiency core.
+
+- The SEH frame hooks reach their thread's state through a pointer cached in
+  the context (X86::host_seh, checked against pthread_self) and read the
+  callback depth through a cached address; recomp_profile_depth answers 0
+  without a thread-local lookup when profiling is compiled out.
+
+- Generated functions read the guest arena base once (gm_) and their memory
+  accessors take that copy (x86.h's _m forms), so the compiler keeps the base
+  in a register instead of reloading g_mem after every guest store.
+
+- SEH frame records are reused from a per-thread pool instead of allocated for
+  every SEH-framed call; log_level() is an inline read of a cached level; the
+  Direct3D 9 command batch appends with memcpy instead of a byte-wise insert.
+
+- Direct3D 9 vertex and index buffer Locks copy in and out, and upload, only
+  the bytes they cover; a buffer locked more than once keeps its guest copy.
+  Each Lock used to copy the whole buffer both ways and upload all of it.
+
+- [translate] flag_liveness = "cfg-ret": "cfg" plus flags dead at RET, for
+  compilers whose callers never read the flags a function returns with
+  (MSVC). Anno 1404's generated code shrinks from 374 to 201 MB of
+  executable and its heaviest harbour view runs about 6% faster.
+
+- Metal: pace presents to the window's screen's real maximum rate
+  (NSScreen.maximumFramesPerSecond). An adaptive ProMotion panel reports no
+  display-mode rate, which read as 60 Hz and capped a 120 Hz screen at 60 FPS.
+- Presenter: a drawable the display reports with no presentation time was
+  never shown; retire it at GPU completion instead of holding its flight slot
+  for the acknowledgement grace, which capped what reached the screen near
+  70 FPS while the game made over 90.
+
+- The Interlocked functions take the guest LOCK spinlock, so they are atomic
+  against LOCK-prefixed instructions on a detached thread; they, SetEvent,
+  ResetEvent and QueryPerformanceCounter no longer need the baton. Anno
+  1404's workers returned for the baton about 15,000 times a second.
+- D3DX effects copy float parameters into shader constants directly instead
+  of converting them one component at a time.
+
+- Inline the guest-store hook check and recomp_return's cached-continuation
+  test into generated code. Both were kept out of line, one copy per
+  generated file, so every guest store and every RET paid a call; on Anno
+  1404's main thread that was over a tenth of its time. The SEH frame state
+  is a thread-local pointer, so reaching it no longer calls an init guard.
+
+- Parallel threads: SetEvent, ReleaseMutex, ReleaseSemaphore and host-signalled
+  events wake only the threads waiting on that object, instead of every
+  thread; a waiter on a waitable timer looks again when it is due.
+  ReleaseSemaphore woke nobody before and relied on those stray wakes.
+- [game] main_sleep1_us (RECOMP_MAIN_SLEEP1_US): how long the main thread's
+  Sleep(1) lasts. A game loop that sleeps a millisecond each frame to share a
+  core gains nothing from it once threads run in parallel.
+
+- Metal: clear the depth of a depth-only pass. A shadow map drawn behind
+  D3D9's NULL colour format has no colour texture, and its Clear was dropped,
+  so the map kept every caster since the game began (trails of moving
+  objects, a background that was never the far plane) and shadowed nearly the
+  whole terrain in shifting patches.
+- Metal: apply D3DRS_DEPTHBIAS in the vertex shader as the absolute depth
+  offset D3D9 defines. Metal's constant bias is in units of the depth format's
+  resolution, which for float depth shrinks with the depth itself; only the
+  slope term still goes through setDepthBias.
+- RECOMP_HOST_CLICKS_FILE: a file the host polls; each appended line
+  ("x,y", "r:x,y", "key=Name") clicks at once, and "probe" probes the next
+  frame. The probe also dumps depth textures as grey images.
+
+- Model MSVC exception frames the CRT builds: /GS frames published through
+  LEA reg,[EBP+d], __SEH_prolog4 and its callers, and EH4 scope-table filters
+  and handlers as translated entries. Treat a CALL followed only by INT3
+  padding as no-return.
+- Run SEH handlers under a dispatcher registration as Windows does, keep an
+  outer catch landing across a nested RtlUnwind (and drop it when a rethrow
+  unwinds past it), and never take an import-thunk jump as a catch landing.
+- Add RECOMP_HOST_CLICKS for unattended windowed runs: timed clicks in guest
+  image pixels through the host's ordinary button path. An entry
+  "seconds:key=Escape" presses a key through the ordinary key path.
+- Answer the whole en-US GetLocaleInfo table (English names, ISO codes, day
+  and month names, monetary formats) and call EnumSystemLocalesA's callback,
+  so STLport can resolve "English_United States.1252" instead of throwing
+  "locale error". Fix LCTYPEs 0x25 and 0x28, which answered date and time
+  formats instead of ITLZERO and the AM designator.
+- Add the Miles 7 mss32 entries a game resolves through delay-load
+  GetProcAddress: F32 master and sample volume/pan levels (results in ST(0)),
+  sample stop/resume/rate/position, stream pause/position/info, speaker
+  configuration, and the 3D listener and sample setters. A missing one raised
+  the delay-load failure exception (c06d007f) and aborted the game.
+- Let the guest heap also allocate from the arena between the import shims
+  and the lowest auxiliary module (heap_add_region). VirtualQuery,
+  GetSystemInfo and thunk decoding see the new region. The low arena
+  (about 200 MB) ran out while Anno 1404 loaded a Quickstart world.
+- Implement the rest of Anno 1404's import table, so no import has an
+  unknown stdcall count (one drifted a worker's stack and broke its SEH
+  chain):
+  - GetComputerNameA, GetFileSizeEx, GetFileTime,
+    GetFileInformationByHandle and GetDiskFreeSpaceEx.
+  - GetTempPath and GetTempFileName, under the guest root's Temp.
+  - FormatMessageA, LoadStringA, wsprintfW and GetKeyboardLayoutNameA.
+  - CreatePen and the SHLWAPI path editors.
+  - Offline WinHTTP, and E_NOTIMPL for the D3DX10 helpers.
+  - Unavailable answers for the debug, pipe, console and change-notification
+    calls.
+- Translate packed SSE/SSE2: float and double arithmetic, min/max, sqrt and
+  reciprocal estimates, predicate compares, unpacks, sign masks,
+  conversions, and the integer subtract, shift, word insert/extract and
+  max forms. Also add CVTSD2SI/CVTSS2SI, and give SSE arithmetic x86's NaN
+  results. Fix MINSS/MINSD/MAXSS/MAXSD, which returned the other operand.
+- Recover functions outside the listing that use 16-byte operands. Block
+  recovery had no spelling for them, so it dropped granny2's SSE routine,
+  which is reached only through its CPU-dispatch slot.
+- GetGlyphOutlineW returns GGO_NATIVE contours and GGO_METRICS from the
+  selected TrueType face. Anno 1404 tessellates its own text from them.
+- Draw Windows core fonts (Georgia, Times New Roman, Arial, Courier New...)
+  from the host's own copy (os_font_dir) when the program did not register
+  them; RECOMP_HOST_FONTS=0 turns this off.
+- AddFontResourceEx resolves paths as CreateFileA does, and logs a font it
+  cannot find; a face with no TrueType source is logged too.
+- Implement IDirect3DDevice9::SetStreamSourceFreq/GetStreamSourceFreq as
+  real hardware instancing. HostD9Draw carries the instance count, and each
+  stream carries a step rate. Metal steps those streams per instance in one
+  instanced draw. Instance data read per vertex had stretched every
+  instanced tree across the screen. Instancing is on whenever stream 0 says
+  INDEXEDDATA, a count of 1 included: Anno 1404's single-instance draws had
+  stepped their instance stream per vertex and smeared pink planes across the
+  scene.
+- RECOMP_D3D9_PROBE_PIXEL=x,y logs, in the probed frame, each draw that
+  changes that pixel, with its pass and shaders.
+- Patch vkd3d (cmake/patches/vkd3d-fx2-sm3-compat.patch) so shader model 2/3
+  effects compile as with fxc:
+  - Float constant folds that produce an infinity or a NaN (pow(0, n)
+    through log2(0), or division by zero) are warnings, as fxc's X4008 is.
+  - fx_2_0 StencilFail/ZFail/Pass take D3DSTENCILOP values; vkd3d wrote the
+    D3DSTENCILCAPS bits, so REPLACE became INCRSAT.
+  - A parameter with no initializer gets a zero value block, as fxc writes
+    it. vkd3d wrote value offset 0, so the parameter read whatever the data
+    section started with (the integers 0, 3, 1, 32). Anno 1404's ocean pass
+    then baked nothing, and the sea showed its render target's 0x7f007f clear
+    colour.
+  Anno 1404's water effects failed to compile, which left the sea magenta.
+- D3DX effects apply a shader constant-table default to a constant no
+  parameter feeds. vkd3d keeps an initialised global or static const as a
+  uniform with a default where fxc folds it into a literal. Anno 1404's
+  projected-grid ocean read zeros there and drew nothing.
+- An include handler that answers S_OK with no bytes provides an empty file,
+  as in D3DX (Anno 1404's "../include/noise.fxh"); a refused include is
+  logged with the handler's address.
+- RECOMP_DUMP_EFFECT_SOURCE takes %d to keep every failing effect source;
+  RECOMP_DUMP_EFFECT_EXPANDED keeps the preprocessed text that diagnostics'
+  line numbers refer to.
+- Support vs_3_0 vertex texture fetch. SetTexture/SetSamplerState stages
+  257-260 and an effect's vertex-shader samplers become pipeline samplers
+  16-19, which HostD9Draw carries. The MSL vertex function declares them,
+  and Metal binds them as vertex textures. Anno 1404's water displaces its
+  surface this way; its vertex shader failed to compile ("tx0" undeclared).
+- Model the Windows timer tick for Sleep with [game] timer_resolution_ms
+  (0, the default, keeps exact deadlines; RECOMP_TIMER_RESOLUTION_MS
+  overrides it). timeBeginPeriod/timeEndPeriod now set a finer tick and
+  balance as on Windows.
+- IDirect3DVertexBuffer9/IndexBuffer9::GetDesc report the format (VERTEXDATA
+  or INDEX16/32), type, usage, pool and FVF instead of zeros.
+- Translate MOVNTPS/MOVNTPD/MOVNTDQ as stores; granny2's vertex deformers
+  trapped on them.
+- Metal diagnostics:
+  - RECOMP_D3D9_LABELS=1 names each effect pass with its input layout.
+  - RECOMP_D3D9_SKIP_LABEL leaves a pass out.
+  - RECOMP_D3D9_SKIP_CYCLE (with _FROM or _AFTER_S) leaves out each pass in
+    turn, for comparing captured frames.
+  - RECOMP_D3D9_STATS also counts occlusion-query polls.
+- Generated shaders (MSL, GLSL, WGSL) follow Direct3D 9's float rules:
+  - A product with a zero factor is zero even against an infinity: MUL,
+    MAD, DP2ADD/DP3/DP4, LRP and the matrix forms use d9_mul and d9_dotN.
+  - LOG of 0 gives -FLT_MAX, and RCP and RSQ of 0 give FLT_MAX.
+  IEEE NaNs in their place coloured Anno 1404's shadowed water pink.
+- Metal: a NULL-format (FOURCC 'NULL') render target has no storage, and a
+  pass with only a depth buffer renders, with its scissor sized from the
+  depth buffer.
+- Diagnostics:
+  - RECOMP_D3D9_PROBE_AT_S triggers the frame probe from the SDL host.
+  - RECOMP_D3D9_TRACE_LABEL logs a pass's constants and vertices.
+  - RECOMP_D3D9_NO_SHADOW makes every shadow lookup lit.
+  - RECOMP_D3D9_STATS lists each distinct Clear.
+  - The D3DX pass log names each sampler and float constant with its value.
+- Add [translate] flag_liveness = "cfg". Flag liveness then follows
+  branches and jump tables across the function's control-flow graph, and a
+  CALL defines the flags. Flags stay live wherever control leaves the
+  function. Most flag writes become dead; the default stays "straight".
+- RECOMP_PROFILE_ROWS sets how many functions a profile report lists.
+- Give each guest thread its own scheduler condition variable. A baton
+  handoff, LeaveCriticalSection or SetEvent now wakes only the baton holder,
+  not every parked thread. Exits and host signals still wake all of them.
+  With 30 threads a shared condition cost about 97 us per handoff instead of
+  2 us. In Anno 1404 that showed up as 17% of gameplay time charged to idle
+  Sleep(1) worker loops.
+- Cache confirmed CALL continuations in front of recomp_return's lookup. Every
+  translated RET ran a binary search over the whole call-return table (about
+  254,000 addresses in Anno 1404).
+- GetTextMetricsA reports the TrueType face's metrics, as GetTextMetricsW
+  does, instead of the fixed 8x16-cell answer. Glyphs are drawn only within
+  their character cell rows, as Windows' hinted glyphs fit. Anno 1404 sizes
+  its 16x16 font atlas from tmHeight, so descenders and underscores showed as
+  bars above the glyphs in the next row.
+- Draw PolyBezier and PolyBezierTo as cubic curves. They drew straight lines
+  through the control points, and Anno 1404 outlines its text glyphs from
+  GGO_NATIVE curves with PolyBezierTo, so the text halos were spiky.
+- Parallel threads mode: the baton is a lock with a wait queue, free when
+  nobody holds it. Blocked threads check their own waits under g_sched_m and
+  take the baton back once. A critical-section release wakes only that
+  section's waiters. Sleep, TLS, last error, Suspend/ResumeThread and the
+  critical sections need no baton from a free thread. The handle table has
+  its own reader-writer lock. The last error is per thread, as in the TEB.
+  Still off by default: Direct3D calls, which the main thread makes
+  thousands of times a frame, each take the baton.
+- Shadow lookups on depth textures sample with the stage's own sampler state
+  plus a less-equal comparison, as Direct3D 9 drivers do, instead of a fixed
+  clamp-to-edge sampler that ignored the game's addressing and border.
+- USER32 IntersectRect from the VCL table is pure too: it replaced the pure
+  registration, so free-running threads took the baton for every call.
+- RECOMP_PARALLEL_STATS reports how long the main thread waited for the
+  baton and was blocked (by reason), and which imports workers held the
+  baton for. The runtime tests run cooperatively unless RECOMP_THREADING says
+  otherwise, whatever threading the game chose.
+- game.toml `threading = "parallel"` builds a game with parallel threads
+  mode on (RECOMP_THREADING still overrides it). In that mode ExitProcess
+  wakes every thread, blocked and reattaching workers stop once the process
+  has exited, and a checkpoint hands the baton to a queued thread.
+- D3DXVec3Project and D3DXVec3Unproject accept null projection, view and
+  world matrices as identity, as the SDK does. They returned null without
+  writing a result. Anno 1404 unprojects its cursor ray with a null world
+  matrix, so ships could be selected but not sent anywhere with a
+  right-click.
+- On macOS, Ctrl+click is a right-click (SDL's emulation hint), so a
+  one-button mouse or trackpad can command Anno 1404's ships and units.
+  RECOMP_HOST_CLICKS takes "seconds:r:x,y" for a right-click.
+- Experimental parallel threads mode (RECOMP_THREADING=parallel, off by
+  default). Every guest thread runs guest code without the baton, which is
+  held only for imports. Callbacks run free and take the baton back before
+  returning to host code. Not yet faster: an idle baton is still parked on a
+  blocked thread, so every import from a free thread costs two thread
+  switches. The baton must become a free lock first.
+- Imports that need no baton run directly from a detached thread
+  (imports_mark_free; RECOMP_FREE_SHIMS=0 turns this off): critical
+  sections, GetCurrentThreadId, GetTickCount (host_millis_free) and the RECT
+  helpers.
+- The guest thread table is reserved up front and grown under the scheduler
+  lock, so a detached thread never reads it mid-reallocation.
+- While threads are detached, the blocked run thread polls the host and
+  sleeps on its own condition (at most 4 ms), so a returning thread gets the
+  baton at once. The host's event wait sometimes sleeps without listening. A
+  host wake is sent only while the run thread really sleeps there, once per
+  sleep.
+- RECOMP_PARALLEL_STATS also reports which imports detached threads return
+  for and who held the baton when an attach waited.
+- guest_event_signal_from_host also wakes the host's idle wait: the run
+  thread asleep there as scheduler heard no condition variable, so a guest
+  thread waiting on a host-signalled event could wait out a 50 ms slice.
+  RECOMP_PARALLEL_STATS also reports those idle sleeps.
+- Add [game] processors (RECOMP_PROCESSORS overrides): the processor count
+  GetSystemInfo and GetProcessAffinityMask report, default 1. A game that
+  sizes its worker pool from it can then run several parallel stretches at
+  once. Threads in parallel stretches take turns inside auxiliary modules:
+  Granny's x87 skinning keeps scratch state in globals, which corrupted
+  skinned meshes when two workers deformed at once. RECOMP_PARALLEL_STATS
+  reports stretch counts, detached time and overlap every five seconds.
+- LOCK-prefixed instructions and XCHG with memory run inside one host
+  spinlock (recomp_lock_acquire/release), so they stay atomic when guest
+  code runs on more than one host thread. Recovered blocks keep their LOCK
+  prefix; capstone's "lock" was dropped. Pure D3DX math shims
+  (imports_mark_pure) are called directly from a parallel stretch, without
+  taking the baton back.
+- Add parallel stretches (RECOMP_PARALLEL_ENTRIES, hex addresses). A listed
+  guest function runs without the baton on its worker thread, beside the
+  baton holder, as it would on a second core. Imports take the baton back
+  for the call. Raising, unwinding, setjmp/longjmp and unknown calls take it
+  back for good. Only functions that use no LOCK-prefixed instruction may be
+  listed. The host's idle wait can now be woken from another thread
+  (host_set_idle_wake), so a returning worker is not left waiting out an
+  event-loop slice.
+- The per-import scheduling checkpoint reads the clock on every eighth call
+  rather than every call; the slice is still one millisecond.
+- Computed jumps check a process-wide count before reading the thread's
+  pending SEH target, and recomp_callback_depth reads a plain __thread
+  mirror: both went through thread_local initialisation guards.
+- D3DX effects resolve a sampler's texture parameter by name once, and the
+  per-pass diagnostics build their key only when the pass's pixel shader
+  changes, not on every draw.
+- x87 writes no longer classify their result into the tag word: fpu_tag
+  tracks only empty or in use, and FNSTENV/FNSAVE derive the full tags from
+  the values (a loaded tag word decides only empty or not, as on hardware).
+  Writes also stop clearing the FILD integer shadow, which is read only when
+  marked exact. Granny's x87 skinning code shrinks by about a fifth.
+- Guest stores test one flag, g_store_hooks, before the memory watch and the
+  DirectDraw dirty ranges, instead of two globals each. Hot SEH frame
+  functions look up their thread-local state and callback depth once per
+  call: on macOS every thread_local access is a function call.
+- Take SEH landing checkpoints with _setjmp/_longjmp on POSIX
+  (recomp_seh_setjmp). Plain setjmp saves the signal mask, which costs two
+  macOS system calls per guarded frame: 12% of Anno 1404's gameplay CPU.
+- Translate the ps_2_x/3_0 derivative instructions DSX and DSY (dfdx/dFdx/
+  dpdx). Shaders using them were refused, so Anno 1404's terrain was never
+  drawn. The CPU rasterizer treats them as a flat derivative.
+
+- Support background execution without repeated window activation while still
+  releasing host input on focus loss. Implement the ANSI lstrcmpiA import.
+- Compile legacy FX 2 named state blocks and sampler initializers, isolate
+  shader register allocation between passes, and restore effect state on End.
+
+- Expose Bink track-zero volume with real mixer gain, and report when playback
+  is far enough behind to skip a frame. Preserve pause timing and guest ABI.
+
+- Correct SSE truncating single-precision conversion to read the 32-bit XMM
+  lane, and return the x86 integer-indefinite for invalid single or double
+  conversions. This restores screen-layout calculations that use CVTTSS2SI.
+
+- Route guest foreground requests to a main-thread host-window activation
+  request. Retry briefly when a game finishes loading after the initial launch
+  activation window; continue reporting actual OS focus events to the guest.
+
+- Return bound D3D9 render-target surfaces with caller-owned COM references,
+  including indexed targets and explicit missing-target/invalid-argument errors.
+
+- Add bounded TrueType character ABC/advance metrics and USER32 rectangle
+  operations. Unsupported native glyph contours report failure so callers can
+  use ordinary filled text instead.
+
+- Resolve the guest's own hostname to a guest-owned loopback HOSTENT and
+  implement numeric IPv4 parsing, byte-order operations and local name-info.
+  Validate Winsock ordinal aliases against DLL exports; preserve honest
+  failures for unavailable host adapter/process inspection.
+
+- Recover inline INT3 debug breaks and their continuations in explicitly named
+  functions. Speculative decoding keeps its conservative padding stop. Preserve
+  the emitted interrupt instruction and flag liveness across its continuation.
+
+- Preserve alternate-entry and decoded switch ownership when selecting a small
+  native discovery module; unresolved switch targets still fail the strict gate.
+
+- Add guest-owned UUID generation/formatting, SHLWAPI filename pointers, the
+  ANSI SHELL32 settings-folder alias and accurate empty NetBIOS enumeration.
+  Optional input-queue, accelerator and power requests fail with balanced ABI.
+
+- Implement Miles redistributable-directory normalization and archive file
+  callbacks. The newer digital-driver interface explicitly reports unavailable.
+
+- Index free heap blocks by size as well as address, avoiding scans through
+  undersized holes while preserving guest address-first-fit allocation and
+  alignment. Check both indexes during heap diagnostics.
+
+- Compile inline vertex/pixel shaders in legacy source effects with a tracked
+  patch to the pinned shader-only vkd3d build. Keep Vulkan runtime probes out
+  of the shader-only dependency configuration.
+
+- Support ephemeral CryptoAPI MD5/SHA-1/SHA-256 hashing on macOS through the
+  platform digest service, with bounded output and real handle lifetimes.
+  Unsupported key operations retain their stdcall ABI and report failure.
+
+- Register file-backed ANSI/UTF-16 TrueType fonts through the existing GDI
+  font rasterizer instead of leaving font-loading imports unbalanced.
+
+- Resume handled continuable software exceptions when their context is unchanged;
+  retain explicit failures for unsupported context redirection and unwind dispositions.
+
+- Add optional periodic live profiling through RECOMP_PROFILE_REPORT_MS for
+  startup diagnostics before the guest presents its first frame.
+
+- Discover bounded switch targets before the function entry and beyond 64 KiB
+  when they point into executable sections. Final translation still requires
+  recovered instruction boundaries. Include underlying function errors when
+  reporting unresolved table entries.
+
+- End translated guest paths at absolute import-table calls to process or
+  thread exit APIs instead of inventing a return into following padding.
+
+- Build the normal GetTickCount clock when built-in game integrations are
+  disabled, without requiring unconfigured frame-pacing hook addresses.
+
+- Implement InitializeCriticalSectionAndSpinCount with the existing recursive
+  scheduler lock and its two-argument stdcall ABI. The single guest processor
+  ignores spinning. Add a focused native critical-section test target.
+
+- Implement InterlockedExchangeAdd and InterlockedCompareExchange under the
+  guest scheduler baton, and report GetCurrentDirectoryW in UTF-16 units with
+  Windows buffer sizing behavior.
+
+- Provide read-only ImageLoad/ImageUnload PE file mappings with guest-owned
+  LOADED_IMAGE records, cached paths, real file handles and validated headers.
+  Add focused image mapping and current-directory contract tests.
+
+- Recognize exception registration that reads FS:[0] into a register before
+  pushing it, proving the adjacent read before installing a host checkpoint.
+  Retire an unlinked checkpoint before MSVC reclaims its stack storage.
+
+- Allow headless and SDL builds without game-specific cursor globals; keep
+  configured cursor integrations conditional on their profile hooks.
+
 - Add a Direct3D 8 frontend with version 8 interfaces and structure layouts,
   FVF and vertex-declaration conversion, vs_1_1/ps_1_1 shader handles, and
   generated unlit fixed-function programs shared by the CPU and GPU renderers.

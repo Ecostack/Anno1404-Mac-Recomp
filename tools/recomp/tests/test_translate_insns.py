@@ -72,6 +72,7 @@ class X86(C.Structure):
         ("fs_base", C.c_uint32),
         ("xmm", (C.c_uint32 * 4) * 8),
         ("mm", C.c_uint64 * 8),
+        ("host_seh", C.c_void_p),
     ]
 
 
@@ -363,6 +364,39 @@ CASES = [
          "f2 0f 5e d1 f2 0f 11 57 18 f2 0f 51 d9 f2 0f 11 5f 20 f2 0f 2a e2 f2 0f 11 67 28 "
          "f2 0f 2c c0 f2 0f 5a e8 f3 0f 11 6f 30 f3 0f 5a f5 f2 0f 11 77 38 66 0f 2f c1 c3",
          sse_scalar_setup),
+    # The high lanes are deliberately nonzero: CVTTSS2SI reads only the low
+    # 32 bits, and invalid inputs produce x86's 0x80000000 integer indefinite.
+    Case("SSE truncating single and double conversion boundaries", 0x0D02FA00,
+         [(0, "MOVUPS XMM1,xmmword ptr [ESI]"),
+          (3, "CVTTSS2SI EAX,XMM1"),
+          (7, "MOV dword ptr [EDI],EAX"),
+          (9, "CVTTSS2SI ECX,dword ptr [ESI + 0x10]"),
+          (14, "MOV dword ptr [EDI + 0x4],ECX"),
+          (17, "CVTTSD2SI EDX,qword ptr [ESI + 0x18]"),
+          (22, "MOV dword ptr [EDI + 0x8],EDX"), (25, "RET")],
+         "0f 10 0e f3 0f 2c c1 89 07 f3 0f 2c 4e 10 89 4f 04 "
+         "f2 0f 2c 56 18 89 57 08 c3",
+         lambda rng: {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+                      "mem": [(SCRATCH + 0x300,
+                               struct.pack("<4f", rng.choice([1280.75, -1.9, 0.0, float("nan"),
+                                                               float("inf"), 2147483648.0]),
+                                           17.5, -3.25, 8.0)
+                               + struct.pack("<fI", rng.choice([-1024.75, 2.9, -2147483648.0,
+                                                                  float("-inf")]), 0x7ff00000)
+                               + struct.pack("<d", rng.choice([123.9, -123.9, float("nan"),
+                                                                2147483648.0, -2147483648.9]))),
+                              (SCRATCH + 0x100, b"\x00" * 16)]}),
+    Case("SSE screen width arithmetic keeps single precision", 0x0D02FB00,
+         [(0, "CVTSI2SS XMM0,dword ptr [ESI]"),
+          (4, "CVTSI2SS XMM1,dword ptr [ESI + 0x4]"),
+          (9, "DIVSS XMM0,XMM1"), (13, "MULSS XMM1,XMM0"),
+          (17, "CVTTSS2SI EAX,XMM1"), (21, "MOV dword ptr [EDI],EAX"), (23, "RET")],
+         "f3 0f 2a 06 f3 0f 2a 4e 04 f3 0f 5e c1 f3 0f 59 c8 f3 0f 2c c1 89 07 c3",
+         lambda rng: {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+                      "mem": [(SCRATCH + 0x300, struct.pack("<ii", 1280, 1024)),
+                              (SCRATCH + 0x100, b"\x00" * 4)]},
+         check=lambda n, u: (struct.unpack("<I", n[SCRATCH + 0x100:SCRATCH + 0x104])[0] == 1280
+                              or pytest.fail("screen width did not remain 1280"))),
     # A conversion's other operand is as often memory or a general register
     # as it is an XMM one, CWDE turns up in the same runtimes, and a guest
     # that reads MXCSR gets the one rounding mode this kit models.
@@ -383,6 +417,38 @@ CASES = [
                                + struct.pack("<q", 0)
                                + struct.pack("<i", rng.randrange(-100000, 100000))),
                               (SCRATCH + 0x100, b"\x00" * 0x40)]}),
+    # Packed single arithmetic, compares, masks, unpacks and conversions:
+    # the vector maths a game compiled with /arch:SSE uses unconditionally.
+    # MINSS/MAXSS sit here too: the destination wins only when it is the
+    # smaller (larger) value, the source on ties and NaNs.
+    Case("SSE packed single arithmetic, compares and shuffles", 0x0D02E400,
+         [(0, "MOVUPS XMM0,xmmword ptr [ESI]"), (3, "MOVUPS XMM1,xmmword ptr [ESI + 0x10]"), (7, "MOVAPS XMM2,XMM0"), (10, "ADDPS XMM2,XMM1"), (13, "MOVUPS xmmword ptr [EDI],XMM2"), (16, "MOVAPS XMM2,XMM0"), (19, "SUBPS XMM2,XMM1"), (22, "MOVUPS xmmword ptr [EDI + 0x10],XMM2"), (26, "MOVAPS XMM2,XMM0"), (29, "MULPS XMM2,xmmword ptr [ESI + 0x10]"), (33, "MOVUPS xmmword ptr [EDI + 0x20],XMM2"), (37, "MOVAPS XMM2,XMM0"), (40, "DIVPS XMM2,XMM1"), (43, "MOVUPS xmmword ptr [EDI + 0x30],XMM2"), (47, "MOVAPS XMM3,XMM0"), (50, "MINPS XMM3,XMM1"), (53, "MOVUPS xmmword ptr [EDI + 0x40],XMM3"), (57, "MOVAPS XMM3,XMM0"), (60, "MAXPS XMM3,XMM1"), (63, "MOVUPS xmmword ptr [EDI + 0x50],XMM3"), (67, "MOVAPS XMM5,XMM0"), (70, "CMPLTPS XMM5,XMM1"), (74, "MOVUPS xmmword ptr [EDI + 0x60],XMM5"), (78, "MOVMSKPS EAX,XMM0"), (81, "MOV dword ptr [EDI + 0x70],EAX"), (84, "MOVAPS XMM6,XMM0"), (87, "UNPCKLPS XMM6,XMM1"), (90, "MOVUPS xmmword ptr [EDI + 0x74],XMM6"), (94, "MOVAPS XMM6,XMM0"), (97, "UNPCKHPS XMM6,XMM1"), (100, "MOVUPS xmmword ptr [EDI + 0x84],XMM6"), (107, "MOVAPS XMM7,XMM0"), (110, "MOVHLPS XMM7,XMM1"), (113, "MOVLHPS XMM7,XMM1"), (116, "MOVUPS xmmword ptr [EDI + 0x94],XMM7"), (123, "MOVAPS XMM4,XMM0"), (126, "MINSS XMM4,XMM1"), (130, "MOVSS dword ptr [EDI + 0xa4],XMM4"), (138, "MOVAPS XMM4,XMM0"), (141, "MAXSS XMM4,dword ptr [ESI + 0x10]"), (146, "MOVSS dword ptr [EDI + 0xa8],XMM4"), (154, "SQRTPS XMM4,xmmword ptr [ESI + 0x20]"), (158, "MOVUPS xmmword ptr [EDI + 0xac],XMM4"), (165, "CVTTPS2DQ XMM4,XMM0"), (169, "MOVUPS xmmword ptr [EDI + 0xbc],XMM4"), (176, "CVTDQ2PS XMM4,xmmword ptr [ESI + 0x30]"), (180, "MOVUPS xmmword ptr [EDI + 0xcc],XMM4"), (187, "RET")],
+         "0f 10 06 0f 10 4e 10 0f 28 d0 0f 58 d1 0f 11 17 0f 28 d0 0f 5c d1 0f 11 57 10 0f 28 d0 0f 59 56 10 0f 11 57 20 0f 28 d0 0f 5e d1 0f 11 57 30 0f 28 d8 0f 5d d9 0f 11 5f 40 0f 28 d8 0f 5f d9 0f 11 5f 50 0f 28 e8 0f c2 e9 01 0f 11 6f 60 0f 50 c0 89 47 70 0f 28 f0 0f 14 f1 0f 11 77 74 0f 28 f0 0f 15 f1 0f 11 b7 84 00 00 00 0f 28 f8 0f 12 f9 0f 16 f9 0f 11 bf 94 00 00 00 0f 28 e0 f3 0f 5d e1 f3 0f 11 a7 a4 00 00 00 0f 28 e0 f3 0f 5f 66 10 f3 0f 11 a7 a8 00 00 00 0f 51 66 20 0f 11 a7 ac 00 00 00 f3 0f 5b e0 0f 11 a7 bc 00 00 00 0f 5b 66 30 0f 11 a7 cc 00 00 00 c3",
+         lambda rng: {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+                      "mem": [(SCRATCH + 0x300,
+                               struct.pack("<8f", *[rng.choice([rng.uniform(-100, 100), 0.0, 2.5])
+                                                    for _ in range(8)])
+                               + struct.pack("<4f", *[rng.uniform(0, 1000) for _ in range(4)])
+                               + struct.pack("<4i", *[rng.randrange(-10**6, 10**6) for _ in range(4)])),
+                              (SCRATCH + 0x100, b"\x00" * 0x100)]}),
+    Case("SSE2 packed double arithmetic, compares and conversions", 0x0D02E500,
+         [(0, "MOVUPD XMM0,xmmword ptr [ESI]"), (4, "MOVUPD XMM1,xmmword ptr [ESI + 0x10]"), (9, "MOVAPD XMM2,XMM0"), (13, "ADDPD XMM2,XMM1"), (17, "MOVUPD xmmword ptr [EDI],XMM2"), (21, "MOVAPD XMM2,XMM0"), (25, "SUBPD XMM2,XMM1"), (29, "MOVUPD xmmword ptr [EDI + 0x10],XMM2"), (34, "MOVAPD XMM2,XMM0"), (38, "MULPD XMM2,xmmword ptr [ESI + 0x10]"), (43, "MOVUPD xmmword ptr [EDI + 0x20],XMM2"), (48, "MOVAPD XMM2,XMM0"), (52, "DIVPD XMM2,XMM1"), (56, "MOVUPD xmmword ptr [EDI + 0x30],XMM2"), (61, "MOVAPD XMM3,XMM0"), (65, "CMPLTPD XMM3,XMM1"), (70, "MOVUPD xmmword ptr [EDI + 0x40],XMM3"), (75, "MOVAPD XMM3,XMM0"), (79, "CMPNLEPD XMM3,XMM1"), (84, "MOVUPD xmmword ptr [EDI + 0x50],XMM3"), (89, "MOVAPD XMM3,XMM0"), (93, "CMPNEQPD XMM3,XMM1"), (98, "MOVUPD xmmword ptr [EDI + 0x60],XMM3"), (103, "MOVAPD XMM3,XMM0"), (107, "CMPLTSD XMM3,XMM1"), (112, "MOVUPD xmmword ptr [EDI + 0x70],XMM3"), (117, "CVTSD2SI EAX,XMM0"), (121, "MOV dword ptr [EDI + 0x80],EAX"), (127, "CVTDQ2PD XMM4,qword ptr [ESI + 0x20]"), (132, "MOVUPD xmmword ptr [EDI + 0x84],XMM4"), (140, "MOVMSKPD ECX,XMM0"), (144, "MOV dword ptr [EDI + 0x94],ECX"), (150, "RET")],
+         "66 0f 10 06 66 0f 10 4e 10 66 0f 28 d0 66 0f 58 d1 66 0f 11 17 66 0f 28 d0 66 0f 5c d1 66 0f 11 57 10 66 0f 28 d0 66 0f 59 56 10 66 0f 11 57 20 66 0f 28 d0 66 0f 5e d1 66 0f 11 57 30 66 0f 28 d8 66 0f c2 d9 01 66 0f 11 5f 40 66 0f 28 d8 66 0f c2 d9 06 66 0f 11 5f 50 66 0f 28 d8 66 0f c2 d9 04 66 0f 11 5f 60 66 0f 28 d8 f2 0f c2 d9 01 66 0f 11 5f 70 f2 0f 2d c0 89 87 80 00 00 00 f3 0f e6 66 20 66 0f 11 a7 84 00 00 00 66 0f 50 c8 89 8f 94 00 00 00 c3",
+         lambda rng: {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+                      "mem": [(SCRATCH + 0x300,
+                               struct.pack("<4d", *[rng.choice([rng.uniform(-1e4, 1e4), 0.0, 0.5])
+                                                    for _ in range(4)])
+                               + struct.pack("<2i", rng.randrange(-10**6, 10**6),
+                                             rng.randrange(-10**6, 10**6))),
+                              (SCRATCH + 0x100, b"\x00" * 0x100)]}),
+    Case("SSE2 packed integer subtracts, shifts, word inserts and masks", 0x0D02E600,
+         [(0, "MOVDQU XMM0,xmmword ptr [ESI]"), (4, "MOVDQU XMM1,xmmword ptr [ESI + 0x10]"), (9, "MOVDQA XMM2,XMM0"), (13, "PSUBD XMM2,XMM1"), (17, "MOVDQU xmmword ptr [EDI],XMM2"), (21, "MOVDQA XMM2,XMM0"), (25, "PSUBQ XMM2,xmmword ptr [ESI + 0x10]"), (30, "MOVDQU xmmword ptr [EDI + 0x10],XMM2"), (35, "MOVDQA XMM2,XMM0"), (39, "PSLLQ XMM2,0xd"), (44, "MOVDQU xmmword ptr [EDI + 0x20],XMM2"), (49, "MOVDQA XMM2,XMM0"), (53, "MOVQ XMM3,qword ptr [ESI + 0x20]"), (58, "PSRLQ XMM2,XMM3"), (62, "MOVDQU xmmword ptr [EDI + 0x30],XMM2"), (67, "PEXTRW EAX,XMM0,5"), (72, "MOV dword ptr [EDI + 0x40],EAX"), (75, "MOVDQA XMM2,XMM0"), (79, "PINSRW XMM2,ECX,3"), (84, "PINSRW XMM2,word ptr [ESI + 0x28],6"), (90, "MOVDQU xmmword ptr [EDI + 0x44],XMM2"), (95, "PMOVMSKB EDX,XMM1"), (99, "MOV dword ptr [EDI + 0x54],EDX"), (102, "MOVDQA XMM2,XMM0"), (106, "PMAXSW XMM2,XMM1"), (110, "MOVDQU xmmword ptr [EDI + 0x58],XMM2"), (115, "RET")],
+         "f3 0f 6f 06 f3 0f 6f 4e 10 66 0f 6f d0 66 0f fa d1 f3 0f 7f 17 66 0f 6f d0 66 0f fb 56 10 f3 0f 7f 57 10 66 0f 6f d0 66 0f 73 f2 0d f3 0f 7f 57 20 66 0f 6f d0 f3 0f 7e 5e 20 66 0f d3 d3 f3 0f 7f 57 30 66 0f c5 c0 05 89 47 40 66 0f 6f d0 66 0f c4 d1 03 66 0f c4 56 28 06 f3 0f 7f 57 44 66 0f d7 d1 89 57 54 66 0f 6f d0 66 0f ee d1 f3 0f 7f 57 58 c3",
+         lambda rng: {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+                      "mem": [(SCRATCH + 0x300, bytes(rng.randrange(256) for _ in range(0x20))
+                               + struct.pack("<Q", rng.randrange(0, 70))
+                               + bytes(rng.randrange(256) for _ in range(8))),
+                              (SCRATCH + 0x100, b"\x00" * 0x100)]}),
     Case("Port string forms store the port read and advance", 0x0D02D000,
          [(0, "INSD ES:EDI,DX"), (1, "INSD.REP ES:EDI,DX"), (3, "OUTSD ESI,DX"),
           (4, "RET")],
@@ -909,3 +975,40 @@ def test_segment_register_loads_do_not_reach_the_flat_model():
     text = "\n".join(tr.translate(fn))
     assert "recomp_int(c, 6u);" in text
     assert "0x23u" not in text and "wr" not in text.split("MOV DS,AX")[1].split("\n")[0]
+
+
+def test_cfg_flag_liveness_follows_branches_and_lets_calls_define_flags():
+    """[translate] flag_liveness = "cfg": a flag write read only after a CALL
+    is dead (the callee defines the flags), one read across a branch inside
+    the function is live, and every flag is live where control leaves."""
+    base = 0x0D02E900
+    listing = T.parse_listing_text(
+        "0d02e900  ADD EAX,0x1\n"        # 0: dead, the CALL defines the flags
+        "0d02e903  CALL 0x0d02e980\n"    # 1
+        "0d02e908  SUB EAX,0x2\n"        # 2: ZF read by the JZ two branches on
+        "0d02e90b  JMP 0x0d02e910\n"     # 3
+        "0d02e90d  NOP\n"                # 4
+        "0d02e910  JZ 0x0d02e914\n"      # 5
+        "0d02e912  ADD EAX,0x3\n"        # 6: dead, the CMP overwrites them all
+        "0d02e914  CMP EAX,EAX\n"        # 7: live, RET hands every flag back
+        "0d02e916  RET\n")               # 8
+    fn = T.Function(base, "cfg_liveness", 0x17, listing)
+    fn.measure(NoImage())
+    tr = T.Translator(NoImage(), {base, 0x0D02E980}, Opts())
+    tr.prepare(fn)
+    fn.index = {ins.addr: k for k, ins in enumerate(fn.insns)}
+    fn.pushed_continuations = set()
+    live = tr.liveness_global(fn)
+    assert live[0] == T.NO_FLAGS
+    assert live[2] == frozenset(("zf",))
+    assert live[6] == T.NO_FLAGS
+    assert live[7] == T.ALL_FLAGS
+    # "cfg-ret": no caller reads what RET hands back, so the CMP is dead too.
+    saved = T.FLAG_LIVENESS
+    try:
+        T.FLAG_LIVENESS = "cfg-ret"
+        live = tr.liveness_global(fn)
+    finally:
+        T.FLAG_LIVENESS = saved
+    assert live[2] == frozenset(("zf",))
+    assert live[7] == T.NO_FLAGS

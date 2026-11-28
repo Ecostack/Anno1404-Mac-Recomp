@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import copy_layouts  # noqa: E402
+import game_config  # noqa: E402
 
 GENERAL_MIDI = ROOT / "third_party/soundfonts/generaluser-gs/GeneralUser-GS.sf2"
 
@@ -22,6 +23,23 @@ def rename_identity(plist_path, name, version):
     if version:
         data.update(CFBundleShortVersionString=version.lstrip("v"), CFBundleVersion=version.lstrip("v"))
     plist_path.write_bytes(plistlib.dumps(data))
+
+
+def bundle_icon(contents, game_dir):
+    """The game's own icon, when the build can see its executable."""
+    exe = game_config.load(game_dir)["developer_exe_path"]
+    if not exe.is_file():
+        return
+    import extract_icon  # Only a real game needs its image libraries.
+    try:
+        extract_icon.write_icns(exe, contents / "Resources/AppIcon.icns")
+    except extract_icon.MissingIconError as error:
+        print("finish_bundle: %s" % error)
+        return
+    plist = contents / "Info.plist"
+    data = plistlib.loads(plist.read_bytes())
+    data["CFBundleIconFile"] = "AppIcon"
+    plist.write_bytes(plistlib.dumps(data))
 
 
 def bundle_ffmpeg(contents, libraries):
@@ -84,6 +102,7 @@ def main():
         subprocess.run([sys.executable, str(ROOT / "tools/recomp/package_texture_pack.py"),
                         str(args.pack), str(resources / "texture-pack")], check=True, cwd=ROOT)
     bundle_ffmpeg(contents, args.ffmpeg_library)
+    bundle_icon(contents, args.game_dir)
     # Seal after every resource is in place: the linker signature alone does
     # not cover the resource envelope.
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(args.bundle)], check=True)

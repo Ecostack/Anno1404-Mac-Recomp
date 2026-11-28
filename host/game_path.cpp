@@ -7,8 +7,12 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static std::string saved_file() {
+    // Games sharing a profile each remember their own executable.
+    if (strcmp(RECOMP_PROFILE_NAME, RECOMP_APP_NAME) != 0)
+        return host_layout().profile_dir + "/game-path-" RECOMP_APP_NAME ".txt";
     return host_layout().profile_dir + "/game-path.txt";
 }
 
@@ -39,6 +43,25 @@ bool game_path_save(const std::string &path) {
     fputs(path.c_str(), f);
     fputc('\n', f);
     return fclose(f) == 0;
+}
+
+void profile_seed() {
+    static const struct {
+        const char *path, *contents;
+    } seed[] = RECOMP_PROFILE_SEED;
+    for (size_t i = 0; seed[i].path; ++i) {
+        const std::string path = host_layout().profile_dir + "/" + seed[i].path;
+        mkdir_p(path.substr(0, path.rfind('/')));
+        OsStat st;
+        if (path.back() == '/' || os_stat(path.c_str(), &st) == 0)
+            continue;
+        if (FILE *f = fopen(path.c_str(), "wb")) {
+            fputs(seed[i].contents, f);
+            fclose(f);
+        } else {
+            fprintf(stderr, RECOMP_APP_NAME ": could not write %s\n", path.c_str());
+        }
+    }
 }
 
 GamePath game_path_resolve(const char *flag, const char *data_root) {

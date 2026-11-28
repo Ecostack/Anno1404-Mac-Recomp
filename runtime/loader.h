@@ -2,6 +2,7 @@
 #pragma once
 #include "game_config.h"
 #include "guest.h"
+#include "memory.h"
 #include <string>
 #include <vector>
 
@@ -53,6 +54,10 @@ struct LoaderModule {
     std::vector<uint8_t> initial_image;
     std::vector<SectionInfo> sections;
 };
+// The parts of [begin, end) no module occupies, in address order; a module's
+// end rounds up to its next page.
+std::vector<HeapRegion> arena_around_modules(std::vector<HeapRegion> modules, uint32_t begin,
+                                             uint32_t end);
 uint32_t loader_module_count();
 const LoaderModule *loader_module(uint32_t i);
 // Count/index enumerate auxiliary modules; name/address lookups include the EXE.

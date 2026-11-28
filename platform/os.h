@@ -15,6 +15,12 @@ extern "C" {
 #endif
 
 // ---------------------------------------------------------------------------
+// Fill with operating-system random bytes: zero on success, -1 on failure.
+int os_random_bytes(void *out, size_t size);
+// Digest algorithms use Windows ALG_ID values (MD5, SHA-1, SHA-256).
+// Returns the digest length, or zero when unavailable. Output has room for 32 bytes.
+size_t os_digest(uint32_t algorithm, const void *data, size_t size, uint8_t *out);
+
 // Threads. A created thread is an opaque handle; identity is a 64-bit id that
 // compares with ==, because the scheduler asks "is the caller this thread"
 // far more often than it joins anything.
@@ -31,6 +37,9 @@ void os_thread_exit(void);          // ends the calling thread; never returns
 // guest's threads draw every frame. A no-op where there is no such control.
 void os_thread_prefer_performance(void);
 OsThreadId os_thread_self(void);
+// A word unique to the calling thread while it runs, as cheap to read as the
+// platform allows; only ever compared for equality.
+uintptr_t os_thread_word(void);
 OsThreadId os_thread_id_of(const OsThread *t);
 
 // ---------------------------------------------------------------------------
@@ -77,6 +86,10 @@ int os_mkstemp(char *template_path);
 int os_mkdtemp(char *template_path);
 // A writable temporary directory without a trailing separator ("/tmp", %TEMP%).
 const char *os_temp_dir(void);
+// The host's font directories, by index from 0, without a trailing
+// separator; NULL past the last. macOS keeps the Windows core fonts (Georgia,
+// Arial, Times New Roman...) in its Supplemental folder.
+const char *os_font_dir(int index);
 // "/dev/null" or "NUL".
 const char *os_null_device(void);
 // Bytes a new file may still take on the volume holding `path` (an existing

@@ -53,6 +53,10 @@ struct Frame {
     bool had_draws = false, supplied = false, gpu = false, shown = false;
     bool released = false, dropped = false, success = true, repeat = false, staged_pixels = false;
     bool completion_fallback = false;
+    // The display reported this drawable with no presentation time: it was
+    // never shown (a superseded or occluded drawable) and retires at GPU
+    // completion rather than waiting out the acknowledgement grace.
+    bool not_presented = false;
     double presented_ts = 0, gpu_ts = 0, submitted_ts = 0, sealed_ts = 0, gpu_ms = 0;
     double acknowledgement_deadline = 0;
     unsigned pending_prefixes = 0;

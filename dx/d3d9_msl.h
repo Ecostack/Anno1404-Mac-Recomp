@@ -23,7 +23,8 @@
 #include <string>
 
 struct D9VSParams {
-    float halfpix[4];    // added to xy, times w: D3D's half-pixel offset in clip space
+    float halfpix[4];    // xy: D3D's half-pixel offset in clip space; z: D3DRS_DEPTHBIAS
+                         // added to depth; both times w
     float ascale[16][4]; // per input register: undoes Metal's normalization of integer formats
 };
 struct D9PSParams {

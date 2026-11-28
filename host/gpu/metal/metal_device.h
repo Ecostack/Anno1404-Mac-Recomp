@@ -104,6 +104,9 @@ class MetalDevice final : public Device {
         CAMetalLayer *layer;
         int w = 0, h = 0;
         std::unordered_map<uint64_t, id<CAMetalDrawable>> drawables; // by texture id
+        // refresh_period's last answer and when (seconds), asked at most once
+        // a second: the pacer asks every refresh.
+        double period = 0, period_at = -1;
     };
     struct Pipe {
         id<MTLRenderPipelineState> render;
